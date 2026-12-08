@@ -30,6 +30,28 @@ Limits requests per client IP to prevent flooding:
 - Default: 60 requests per minute per IP
 - Returns HTTP 429 when exceeded
 
+The client IP comes from `X-Forwarded-For` (rightmost entry that is not a trusted
+proxy) or `X-Real-IP`, but only when the direct peer is a trusted proxy. Requests
+from any other peer are keyed by their own address, so a client can't evade the
+limits by sending made-up forwarding headers. Trusted proxies default to loopback
+and private ranges; set them explicitly if your proxy connects from elsewhere, or
+to `[]` if POSSE is reachable without a proxy:
+
+```yaml
+security:
+  trusted_proxies:
+    - "172.18.0.0/16"
+```
+
+### Outbound Request (SSRF) Protection
+
+Webmention discovery, sending, and verification of received webmentions fetch
+URLs chosen by third parties. These requests may only reach publicly routable
+addresses: private, loopback, link-local, CGNAT (`100.64.0.0/10`) and other
+special-purpose ranges are refused. The check runs on every redirect hop and again
+on the address each connection actually opens, so DNS rebinding can't redirect a
+request to an internal service after the hostname passed the check.
+
 #### Global Discovery Rate Limiting
 Limits expensive discovery operations that query external APIs:
 - Default: 50 discovery attempts per minute (globally)
@@ -167,6 +189,26 @@ Here's a hardened Caddyfile configuration for the interactions endpoint:
     # ... rest of config
 }
 ```
+
+### Behind Cloudflare Tunnel
+
+When `cloudflared` connects to Caddy, `{remote_host}` is the tunnel container's
+address, so every visitor would share one rate-limit bucket. Forward the client IP
+that Cloudflare reports instead (Cloudflare sets `Cf-Connecting-IP` at its edge and
+overwrites any value the visitor sends):
+
+```caddy
+reverse_proxy ghost-posse:5000 {
+    header_up X-Real-IP {header.Cf-Connecting-Ip}
+    header_up X-Forwarded-For {header.Cf-Connecting-Ip}
+    header_up X-Forwarded-Proto https
+}
+```
+
+POSSE believes these headers because Caddy connects from a private Docker address
+(trusted by default). Any other container on that Docker network could also reach
+POSSE and set them; to rule that out, pin Caddy's address on the network and list
+only it in `security.trusted_proxies`.
 
 ## Configuration Reference
 

@@ -672,6 +672,30 @@ class TestIsPrivateOrLoopback:
         ]
         assert _is_private_or_loopback("http://link-local.test/webmention") is True
 
+    @patch("indieweb.webmention.socket.getaddrinfo")
+    def test_blocks_cgnat(self, mock_getaddrinfo):
+        # 100.64.0.0/10 is not "private" to Python but is not public either
+        # (carrier-grade NAT, Tailscale).
+        mock_getaddrinfo.return_value = [
+            (2, 1, 0, "", ("100.100.100.100", 0)),
+        ]
+        assert _is_private_or_loopback("http://tailnet.test/webmention") is True
+
+    @patch("indieweb.webmention.socket.getaddrinfo")
+    def test_blocks_ipv4_mapped_loopback(self, mock_getaddrinfo):
+        mock_getaddrinfo.return_value = [
+            (10, 1, 0, "", ("::ffff:127.0.0.1", 0, 0, 0)),
+        ]
+        assert _is_private_or_loopback("http://mapped.test/webmention") is True
+
+    @patch("indieweb.webmention.socket.getaddrinfo")
+    def test_blocks_when_any_resolved_address_is_private(self, mock_getaddrinfo):
+        mock_getaddrinfo.return_value = [
+            (2, 1, 0, "", ("93.184.216.34", 0)),
+            (2, 1, 0, "", ("10.0.0.1", 0)),
+        ]
+        assert _is_private_or_loopback("http://mixed.test/webmention") is True
+
 
 # =========================================================================
 # Session / User-Agent / Redirect Limit Tests
@@ -688,6 +712,42 @@ class TestBuildSession:
         session = _build_session()
         assert session.max_redirects == MAX_REDIRECTS
         assert session.max_redirects == 20
+
+    def test_ignores_environment_proxies(self):
+        assert _build_session().trust_env is False
+
+    def test_refuses_connection_to_non_public_address(self):
+        """The connection-level guard checks the address actually connected to.
+
+        This is what stops DNS rebinding: even when the up-front hostname check
+        is bypassed entirely, a socket opened to a loopback address is refused
+        before the request is sent.
+        """
+        import http.server
+        import threading
+
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/internal"
+            with pytest.raises(requests.exceptions.RequestException, match="non-public address"):
+                _build_session().get(url, timeout=5)
+            assert hits == []
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 class TestDiscoveryProtections:
