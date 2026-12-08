@@ -387,30 +387,88 @@ def record_request(client_ip: str) -> None:
             del _request_rate_cache[ip]
 
 
-def get_client_ip_from_request() -> str:
-    """Resolve a syntactically valid client IP from trusted proxy headers.
+# Peers whose X-Forwarded-For / X-Real-IP headers are believed when no
+# security.trusted_proxies is configured: loopback and private ranges, which is
+# where a reverse proxy on the same host or Docker network connects from.
+DEFAULT_TRUSTED_PROXIES = (
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+)
 
-    Prefers proxy-provided headers and falls back to remote_addr. Invalid values
-    are ignored so attacker-controlled garbage does not create arbitrary
-    rate-limit keys.
-    """
-    candidates = [
-        request.headers.get("X-Real-IP"),
-        request.headers.get("X-Forwarded-For", "").split(",")[0].strip(),
-        request.remote_addr,
-    ]
 
-    for candidate in candidates:
-        if not candidate:
-            continue
-        candidate = candidate.strip()
+def parse_trusted_proxies(entries: Any) -> list:
+    """Parse trusted proxy IPs/CIDRs into networks, skipping invalid entries."""
+    if isinstance(entries, str):
+        entries = [entries]
+    networks = []
+    for entry in entries or []:
         try:
-            ipaddress.ip_address(candidate)
-            return candidate
+            networks.append(ipaddress.ip_network(str(entry).strip(), strict=False))
         except ValueError:
-            continue
+            logger.warning(f"Ignoring invalid security.trusted_proxies entry: {entry!r}")
+    return networks
 
-    return "unknown"
+
+def _parse_ip(value: Optional[str]):
+    """Parse an IP address, unwrapping IPv4-mapped IPv6. Returns None if invalid."""
+    if not value:
+        return None
+    try:
+        addr = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return addr
+
+
+def get_client_ip_from_request() -> str:
+    """Resolve the client IP, believing forwarding headers only from trusted proxies.
+
+    A direct client can put anything in X-Forwarded-For or X-Real-IP, so those
+    headers are only used when the TCP peer (remote_addr) is a trusted proxy.
+    X-Forwarded-For is read from the right: each proxy appends the address it
+    received the request from, so the rightmost entry that is not itself a
+    trusted proxy is the real client, while entries to its left are whatever
+    the client sent. X-Real-IP is used only when there is no X-Forwarded-For.
+    """
+    remote = _parse_ip(request.remote_addr)
+    if remote is None:
+        return "unknown"
+
+    trusted = current_app.config.get("TRUSTED_PROXIES")
+    if trusted is None:
+        trusted = parse_trusted_proxies(DEFAULT_TRUSTED_PROXIES)
+
+    def is_trusted(addr) -> bool:
+        return any(addr in network for network in trusted)
+
+    if not is_trusted(remote):
+        return str(remote)
+
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+    if hops:
+        client = remote
+        for hop in reversed(hops):
+            addr = _parse_ip(hop)
+            if addr is None:
+                # Can't attribute anything left of a malformed entry.
+                break
+            client = addr
+            if not is_trusted(addr):
+                break
+        return str(client)
+
+    real_ip = _parse_ip(request.headers.get("X-Real-IP"))
+    if real_ip is not None:
+        return str(real_ip)
+
+    return str(remote)
 
 
 def validate_referrer(referrer: Optional[str], allowed_referrers: list) -> bool:
@@ -659,6 +717,14 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         logger.info("Referrer validation enabled for %d origin(s)", len(app.config['ALLOWED_REFERRERS']))
     else:
         logger.info("Referrer validation disabled (no allowed_referrers configured)")
+
+    # Reverse proxies whose X-Forwarded-For / X-Real-IP headers are believed
+    # when resolving the client IP for rate limiting. Unset → loopback and
+    # private ranges; an empty list → never trust forwarding headers.
+    trusted_proxies = security_config.get("trusted_proxies")
+    app.config["TRUSTED_PROXIES"] = parse_trusted_proxies(
+        DEFAULT_TRUSTED_PROXIES if trusted_proxies is None else trusted_proxies
+    )
 
     # Rate limiting configuration
     app.config["RATE_LIMIT_ENABLED"] = security_config.get("rate_limit_enabled", True)

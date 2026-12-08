@@ -35,6 +35,8 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 
 logger = logging.getLogger(__name__)
@@ -46,17 +48,38 @@ MAX_REDIRECTS = 20  # W3C Webmention spec recommendation
 MAX_SEND_RESPONSE_BYTES = 65_536  # 64 KB cap for POST response bodies
 
 
-def _is_private_or_loopback(url: str) -> bool:
-    """Check if a URL resolves to a private or loopback address.
+class BlockedAddressError(requests.exceptions.RequestException):
+    """A request target (or one of its redirect hops) resolved to a blocked address."""
 
-    Prevents SSRF by rejecting URLs whose hostname resolves to
-    localhost, loopback, or private network ranges.
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    """Return True for any address that is not publicly routable.
+
+    ``is_global`` excludes private, loopback, link-local, reserved, CGNAT
+    (100.64.0.0/10), documentation and other special-purpose ranges, so an
+    allowlist of "globally routable" is stricter than enumerating bad ranges.
+    IPv4-mapped IPv6 addresses are checked as their IPv4 equivalent.
+    """
+    addr = ipaddress.ip_address(ip_str)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return not addr.is_global or addr.is_multicast
+
+
+def _is_private_or_loopback(url: str) -> bool:
+    """Check if a URL resolves to an address that is not publicly routable.
+
+    Prevents SSRF by rejecting URLs whose hostname resolves to localhost,
+    private networks, or any other non-global range. This is an early check
+    that gives a clear error; the connection-level guard installed by
+    ``_build_session`` re-checks the address actually connected to, which
+    also defeats DNS rebinding between this lookup and the request.
 
     Args:
         url: The URL to check.
 
     Returns:
-        True if the URL resolves to a private/loopback address.
+        True if the URL resolves to a blocked address.
     """
     try:
         parsed = urlparse(url)
@@ -68,10 +91,9 @@ def _is_private_or_loopback(url: str) -> bool:
         infos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
         for family, _, _, _, sockaddr in infos:
             ip_str = sockaddr[0]
-            addr = ipaddress.ip_address(ip_str)
-            if addr.is_private or addr.is_loopback or addr.is_reserved or addr.is_link_local:
+            if _is_blocked_ip(ip_str):
                 logger.warning(
-                    f"Blocked request to private/loopback address: url={url}, resolved={ip_str}"
+                    f"Blocked request to non-public address: url={url}, resolved={ip_str}"
                 )
                 return True
     except (socket.gaierror, ValueError, OSError) as e:
@@ -81,19 +103,74 @@ def _is_private_or_loopback(url: str) -> bool:
     return False
 
 
+class _PublicOnlyConnectionMixin:
+    """Refuse a connection whose peer turns out to be a non-public address.
+
+    Hostnames are resolved again when the socket is opened, so checking the
+    resolved address up front is not enough: a short-TTL DNS record can answer
+    with a public IP for the check and a private one for the connection. This
+    checks the address of the socket actually opened, before any bytes are sent.
+    """
+
+    def _new_conn(self):
+        sock = super()._new_conn()
+        try:
+            peer_ip = sock.getpeername()[0]
+            blocked = _is_blocked_ip(peer_ip)
+        except (OSError, ValueError):
+            sock.close()
+            raise
+        if blocked:
+            sock.close()
+            raise BlockedAddressError(
+                f"Blocked connection to non-public address {peer_ip} for host {self.host}"
+            )
+        return sock
+
+
+class _PublicOnlyHTTPConnection(_PublicOnlyConnectionMixin, HTTPConnection):
+    pass
+
+
+class _PublicOnlyHTTPSConnection(_PublicOnlyConnectionMixin, HTTPSConnection):
+    pass
+
+
+class _PublicOnlyHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _PublicOnlyHTTPConnection
+
+
+class _PublicOnlyHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _PublicOnlyHTTPSConnection
+
+
+class _PublicOnlyAdapter(HTTPAdapter):
+    """HTTPAdapter whose connections may only reach publicly routable addresses."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _PublicOnlyHTTPConnectionPool,
+            "https": _PublicOnlyHTTPSConnectionPool,
+        }
+
+
 def _build_session() -> requests.Session:
     """Build a requests Session with webmention-appropriate settings.
 
-    Configures User-Agent and redirect limits per W3C spec recommendations.
+    Configures User-Agent and redirect limits per W3C spec recommendations,
+    and only allows connections to publicly routable addresses. Environment
+    proxy settings are ignored: through a proxy the peer is the proxy itself,
+    so the connection-level address check could not protect the request.
     """
     session = requests.Session()
     session.headers["User-Agent"] = WEBMENTION_USER_AGENT
     session.max_redirects = MAX_REDIRECTS
+    session.trust_env = False
+    adapter = _PublicOnlyAdapter()
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
     return session
-
-
-class BlockedAddressError(requests.exceptions.RequestException):
-    """A request target (or one of its redirect hops) resolved to a blocked address."""
 
 
 def _checked_get(session: requests.Session, url: str, **kwargs) -> requests.Response:

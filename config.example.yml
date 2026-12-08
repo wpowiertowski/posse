@@ -145,6 +145,14 @@ security:
     - "https://www.yourblog.com"
     # - "*.yourblog.com"  # Wildcard for all subdomains
 
+  # Reverse proxies allowed to report the client IP via X-Forwarded-For / X-Real-IP
+  # (IPs or CIDRs). Forwarding headers from any other peer are ignored, so clients
+  # can't dodge rate limits by sending their own. Default when unset: loopback and
+  # private ranges (a proxy on the same host or Docker network). Set to [] if POSSE
+  # is reachable without a proxy.
+  # trusted_proxies:
+  #   - "172.18.0.0/16"  # e.g. the Docker network Caddy connects from
+
   # IP-based rate limiting
   rate_limit_enabled: true  # Enable/disable rate limiting (default: true)
   rate_limit_requests: 60  # Max requests per IP per window (default: 60)
