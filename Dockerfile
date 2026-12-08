@@ -10,7 +10,10 @@ FROM python:3.14-alpine@sha256:3f818d6811ff5f3f2b5e5d836df3d25c2dd2e588d3b498133
 # Install GNU wget to mitigate CVE-2025-60876 (BusyBox wget vulnerability)
 # Upgrade libuuid to >= 2.42.3-r1 for util-linux CVE-2026-53612/53613/53614,
 # CVE-2026-76642 and CVE-2026-78408/78409/78410
-RUN apk add --no-cache --upgrade zlib wget libuuid
+# Upgrade busybox to >= 1.37.0-r32 for CVE-2026-140044 and musl to >= 1.2.6-r3
+# for CVE-2026-107891
+RUN apk add --no-cache --upgrade zlib wget libuuid \
+    busybox busybox-binsh ssl_client musl musl-utils
 
 # Install build dependencies for Python packages with C extensions
 RUN apk add --no-cache gcc musl-dev libffi-dev
