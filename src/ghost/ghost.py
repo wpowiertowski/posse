@@ -405,11 +405,16 @@ def parse_trusted_proxies(entries: Any) -> list:
     if isinstance(entries, str):
         entries = [entries]
     networks = []
-    for entry in entries or []:
+    for index, entry in enumerate(entries or []):
         try:
             networks.append(ipaddress.ip_network(str(entry).strip(), strict=False))
         except ValueError:
-            logger.warning(f"Ignoring invalid security.trusted_proxies entry: {entry!r}")
+            # Log the position, not the value: this sits in the security config
+            # next to secrets, and a misplaced one must not end up in the logs.
+            logger.warning(
+                f"Ignoring invalid security.trusted_proxies entry at index {index}: "
+                "expected an IP address or CIDR"
+            )
     return networks
 
 
