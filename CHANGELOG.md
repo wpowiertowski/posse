@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## [1.3.1] - 2026-12-29
+
+### Added
+
+- **Nested reply threads in interaction data** - Interaction sync now stores the replies beneath each direct reply to a syndicated post, not just the direct replies themselves. Each `reply_previews` item carries a `children` list with the same shape, rebuilt from data Mastodon's `status_context` and Bluesky's `get_post_thread` already return, so no extra API calls are made. Each direct reply keeps at most 20 nested replies, 10 levels deep (`REPLY_THREAD_MAX_REPLIES`, `REPLY_THREAD_MAX_DEPTH`), chosen breadth-first. Nested replies trigger Pushover notifications, except replies from the syndicating account itself. The widget renders threads indented under their parent and tolerates a missing `children`, so it can be deployed ahead of the image (#188)
+- **`security.trusted_proxies` setting** - Optional list of IPs/CIDRs whose forwarding headers are trusted when resolving the client IP. Defaults to loopback and private ranges, which covers a reverse proxy on the same Docker network; `[]` disables header trust. Documented in `config.example.yml` and `docs/SECURITY_HARDENING.md` (#204)
+
+### Changed
+
+- **Base image `python:3.14-alpine` → `python:3.15-alpine`**, still pinned by digest; the supported Python range is now `>=3.14,<3.16` (#196, #209)
+- **Dependency bumps** - gunicorn 26.2.0 → 27.0.1, Mastodon.py 2.2.2 → 2.4.0, atproto 0.0.71 → 0.0.75, pydantic 2.12.5 → 2.14.4, mf2py 2.0.1 → 2.0.2, pyyaml 6.0.3 → 6.0.5, websockets 15.0.1 → 17.4, pytest 9.1.1 → 9.2.0, and the pinned GitHub Actions. gunicorn 27 rejects requests whose `Transfer-Encoding` does not end in `chunked` with a 400 (#186, #203, #206, #210)
+
+### Fixed
+
+- **Followers-only and direct Mastodon replies shown in the widget** - Direct and nested Mastodon replies are now limited to `public` and `unlisted` statuses; anything below a non-public reply is dropped too (#188)
+
+### Security
+
+- **Rate limits bypassable with spoofed forwarding headers** - `X-Forwarded-For` and `X-Real-IP` were trusted from any peer, so a client could change its apparent IP on every request and evade the per-IP limits on the reply form, webmention receiver and interactions API. They are now honoured only from trusted proxies, and `X-Forwarded-For` is read right-to-left (#204)
+- **SSRF guard gaps** - Outbound requests now refuse any address that is not publicly routable, adding CGNAT/Tailscale (`100.64.0.0/10`) and IPv4-mapped IPv6 loopback. Webmention sessions check the IP of each connection after it opens, so a DNS rebind after the up-front check cannot reach an internal address, and they ignore environment proxy settings (#204)
+- **Python dependency advisories** - anyio 4.12.1 → 4.15.1 (CVE-2026-63374, PYSEC-2026-4024/4025), urllib3 2.7.0 → 2.8.0 (CVE-2026-97687/97689, PYSEC-2026-4175/4176/4177), soupsieve 2.8.4 → 4.1.4 (PYSEC-2026-4170/4171), werkzeug 3.1.8 → 3.1.9 (GHSA-g6x2-hccm-hh4m), Pillow 12.3.0 → 13.0.0, certifi 2026.1.4 → 2026.10.23, dnspython 2.8.0 → 2.9.2, cryptography 50.0.1 → 50.0.2 (#180, #191, #203)
+- **Alpine package advisories** - The image now force-upgrades libuuid (util-linux CVE-2026-53612/53613/53614, CVE-2026-76642, CVE-2026-78408/78409/78410), busybox (CVE-2026-140044), musl (CVE-2026-107891) and sqlite-libs (CVE-2026-119373/119374/119379 via the base image refresh, CVE-2026-119586) (#180, #203, #209, #211)
+- **OSV suppression for an unreachable Pillow advisory** - `osv-scanner.toml` returns with one entry: GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940), a SIGFPE in `ImageMath` integer division that has no fixed Pillow release. POSSE never calls `ImageMath`. The entry expires on 2027-03-31 so the scan re-flags it if no fix has landed (#212)
+
+
 ## [1.3.0] - 2026-09-01
 
 ### Added
@@ -298,7 +323,9 @@ Key capabilities:
 - Secure credential management using Docker secrets
 - JSON schema validation for all webhook payloads
 
-[Unreleased]: https://github.com/wpowiertowski/posse/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/wpowiertowski/posse/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/wpowiertowski/posse/compare/v1.3.0...v1.3.1
+[1.3.0]: https://github.com/wpowiertowski/posse/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/wpowiertowski/posse/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/wpowiertowski/posse/compare/v1.1.3...v1.2.0
 [1.1.3]: https://github.com/wpowiertowski/posse/compare/v1.1.2...v1.1.3

@@ -211,3 +211,4 @@ secrets/
 pushover_*.txt
 data
 .codex-tmp
+.DS_Store
