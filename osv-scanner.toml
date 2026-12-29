@@ -1,0 +1,12 @@
+# Advisories the OSV dependency scan should skip. Each entry needs a reason and
+# an effectiveUntil date, so it resurfaces if the exception outlives its cause.
+
+# Pillow ImageMath integer divide/modulo of INT32_MIN by -1 raises SIGFPE.
+# No released Pillow version fixes it yet (fix merged upstream in
+# python-pillow/Pillow#10641, not in 13.0.0). POSSE never calls ImageMath: the
+# Bluesky client only opens, converts, resizes and saves images. Remove this
+# entry once a fixed Pillow release is locked.
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+effectiveUntil = 2027-03-31
+reason = "Unreachable: POSSE does not use ImageMath; no fixed Pillow release yet"
