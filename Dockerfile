@@ -12,8 +12,9 @@ FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15e
 # CVE-2026-76642 and CVE-2026-78408/78409/78410
 # Upgrade busybox to >= 1.37.0-r32 for CVE-2026-140044 and musl to >= 1.2.6-r3
 # for CVE-2026-107891
+# Upgrade sqlite-libs to >= 3.54.1-r1 for CVE-2026-119586
 RUN apk add --no-cache --upgrade zlib wget libuuid \
-    busybox busybox-binsh ssl_client musl musl-utils
+    busybox busybox-binsh ssl_client musl musl-utils sqlite-libs
 
 # Install build dependencies for Python packages with C extensions
 RUN apk add --no-cache gcc musl-dev libffi-dev
