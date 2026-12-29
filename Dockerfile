@@ -3,7 +3,7 @@
 # CVE-2025-60876 fix: Install GNU wget to replace vulnerable BusyBox wget (1.37.0-r30)
 # Pinned by digest so a Docker Hub tag compromise can't silently change the
 # base image; Dependabot keeps the digest current alongside the tag.
-FROM python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
+FROM python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
 
 # CVE-2026-22184 fix: Explicitly upgrade zlib to >= 1.3.1.3 to fix critical buffer overflow
 # This critical vulnerability (CVSS 9.3) affects zlib <= 1.3.1.2 in the untgz utility
