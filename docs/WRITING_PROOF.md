@@ -14,6 +14,9 @@ POSSE's record. What it does **not** show: who typed the text, or whether any
 of it was generated. Pasting a finished article in one go shows up as a
 single large jump.
 
+For step-by-step setup and use, see the
+[Writing Proof Guide](WRITING_PROOF_GUIDE.md). This page is the reference.
+
 ## What the signatures do and don't guarantee
 
 Read this before relying on a history.

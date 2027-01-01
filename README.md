@@ -18,6 +18,7 @@ Use the README for quick setup, then follow the focused guides:
 - [Social Interaction Sync Guide](docs/INTERACTION_SYNC_README.md) - syncing likes/reposts/replies back to Ghost
 - [Webmention Reply Guide](docs/WEBMENTION_REPLY_GUIDE.md) - self-hosted reply form and webmention publishing
 - [Webmention Sending Guide](docs/WEBMENTION_SENDING_GUIDE.md) - tag-triggered webmention sending to configurable targets
+- [Writing Proof Guide](docs/WRITING_PROOF_GUIDE.md) - signed writing history of each post, shown in the Ghost widget
 - [Security Hardening Guide](docs/SECURITY_HARDENING.md) - endpoint protection and deployment hardening
 - [Interaction Sync Architecture](docs/INTERACTION_SYNC_ARCHITECTURE.md) - internals and data flow
 - [Widget Documentation](widget/docs/README.md) - embedding the social interactions widget
@@ -32,6 +33,7 @@ Use the README for quick setup, then follow the focused guides:
 - Social interaction sync API for Ghost widgets
 - Tag-triggered webmention sending to configurable targets (e.g. IndieWeb News)
 - Optional self-hosted webmention reply form and W3C-compliant receiver (`/webmention`)
+- Optional signed writing history of every Ghost save, verifiable by readers in the widget
 - Optional Pushover notifications for syndication events and new social interaction replies
 
 ## Quick Start
@@ -113,6 +115,7 @@ Reference those files from `config.yml` or mount them at `/run/secrets/...` in D
 - Webmention reply form: [docs/WEBMENTION_REPLY_GUIDE.md](docs/WEBMENTION_REPLY_GUIDE.md)
 - Webmention receiver: [docs/WEBMENTION_RECEIVER_DESIGN.md](docs/WEBMENTION_RECEIVER_DESIGN.md)
 - Webmention sending: [docs/WEBMENTION_SENDING_GUIDE.md](docs/WEBMENTION_SENDING_GUIDE.md)
+- Writing proof: [docs/WRITING_PROOF_GUIDE.md](docs/WRITING_PROOF_GUIDE.md)
 - Security controls and reverse proxy hardening: [docs/SECURITY_HARDENING.md](docs/SECURITY_HARDENING.md)
 
 ## Runtime Endpoints
@@ -127,6 +130,9 @@ Reference those files from `config.yml` or mount them at `/run/secrets/...` in D
 - `POST /api/webmention/reply`: reply submission endpoint (when `webmention_reply` is enabled)
 - `GET /reply/<reply_id>`: published h-entry source page for a reply
 - `GET /api/webmentions?target=<url>`: query verified received webmentions for a target URL (when `webmention_receiver` is enabled)
+- `POST /webhook/ghost/post-saved`: records each Ghost save in the post's signed writing history (when `writing_proof` is enabled)
+- `GET /api/proof/<ghost_post_id>`: writing history summary for the widget (when `writing_proof` is enabled)
+- `GET /api/proof/<ghost_post_id>/log`: full signed writing history (when `writing_proof` is enabled)
 
 ## Development
 
