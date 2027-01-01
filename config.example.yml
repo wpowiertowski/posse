@@ -205,3 +205,18 @@ webmention_receiver:
     - "https://yourblog.com"
   rate_limit: 10                  # Max incoming webmentions per IP per window
   rate_limit_window_seconds: 60   # Window in seconds
+
+# =============================================================================
+# Writing Proof
+# =============================================================================
+# Record a signed history of every save of every post: a fingerprint (SHA-256),
+# word count and time per change, hash-linked and Ed25519-signed. No text is
+# stored. In Ghost, add "Post created" and "Post updated" webhooks pointing at
+# POST /webhook/ghost/post-saved. Requires security.ghost_webhook_secret.
+# See docs/WRITING_PROOF.md.
+writing_proof:
+  enabled: false
+  # Ed25519 private key (PEM). If omitted, one is generated on first start at
+  # <interactions.cache_directory>/writing_proof_ed25519.pem. Back it up with
+  # the database: losing it means later entries are signed by a new key.
+  # signing_key_file: "/run/secrets/writing_proof_signing_key"

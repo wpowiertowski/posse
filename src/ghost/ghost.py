@@ -799,6 +799,29 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         logger.info("Webmention reply form enabled for %d origin(s)", len(app.config['REPLY_ALLOWED_TARGET_ORIGINS']))
 
     # =================================================================
+    # Writing Proof Configuration
+    # =================================================================
+    proof_config = config.get("writing_proof", {})
+    app.config["WRITING_PROOF_SIGNER"] = None
+    if proof_config.get("enabled", False):
+        from writing_proof import load_signer
+        try:
+            signer = load_signer(
+                proof_config.get("signing_key_file"),
+                app.config["INTERACTIONS_STORAGE_PATH"],
+            )
+        except (OSError, ValueError) as e:
+            logger.error(f"Writing proof disabled: could not load the signing key: {e}")
+        else:
+            app.config["WRITING_PROOF_SIGNER"] = signer
+            logger.info(f"Writing proof enabled (signing key {signer.key_id})")
+            if not ghost_webhook_secret:
+                logger.warning(
+                    "Writing proof needs GHOST_WEBHOOK_SECRET: saves will not be "
+                    "recorded until a webhook secret is configured"
+                )
+
+    # =================================================================
     # Webmention Receiver Configuration
     # =================================================================
     receiver_config = config.get("webmention_receiver", {})
@@ -996,6 +1019,71 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
                 "status": "error",
                 "message": "Internal server error"
             }), 500
+
+    @app.route("/webhook/ghost/post-saved", methods=["POST"])
+    def receive_ghost_post_saved():
+        """Record a Ghost save in the post's signed writing history.
+
+        Point Ghost's "Post created" and "Post updated" webhooks here. Ghost
+        sends these for drafts as well as published posts, on every save. Each
+        save whose content changed becomes one signed, hash-linked entry
+        holding a fingerprint of the content (never the text); see
+        writing_proof.proof. Saves never trigger syndication.
+
+        Requires a Ghost webhook secret: without one, anyone could inject saves
+        into a post's history and POSSE would sign them.
+
+        Success Response (200):
+            {"status": "success", "post_id": "...", "recorded": true,
+             "reason": "changed" | "unchanged" | "stale", "version": 12}
+        """
+        signer = current_app.config.get("WRITING_PROOF_SIGNER")
+        if signer is None:
+            return jsonify({"status": "error", "message": "Writing proof is not enabled"}), 404
+        if not current_app.config.get("GHOST_WEBHOOK_SECRET"):
+            logger.error("Writing proof save rejected: no Ghost webhook secret configured")
+            return jsonify({"status": "error", "message": "Webhook secret required"}), 503
+
+        sig_error = _check_ghost_signature()
+        if sig_error is not None:
+            return sig_error
+
+        if not request.is_json:
+            return jsonify({"error": "Content-Type must be application/json"}), 400
+
+        try:
+            payload = request.get_json()
+            validate_ghost_post(payload)
+        except GhostPostValidationError as e:
+            logger.error(f"Writing proof payload validation failed: {e}")
+            return jsonify({"status": "error", "message": "Invalid Ghost post payload"}), 400
+
+        post_data = payload["post"]["current"]
+        post_id = post_data["id"]
+        if not validate_ghost_post_id(post_id):
+            return jsonify({"status": "error", "message": "Invalid post ID"}), 400
+
+        try:
+            from interactions.storage import InteractionDataStore
+            from writing_proof import record_save
+
+            store = InteractionDataStore(current_app.config.get("INTERACTIONS_STORAGE_PATH", "./data"))
+            result = record_save(store, signer, post_data)
+        except Exception:
+            logger.error(f"Failed to record writing proof for post {post_id}", exc_info=True)
+            return jsonify({"status": "error", "message": "Internal server error"}), 500
+
+        if result["recorded"]:
+            logger.info(f"Writing proof: post {post_id} version {result['n']} recorded")
+        else:
+            logger.debug(f"Writing proof: post {post_id} save not recorded ({result['reason']})")
+        return jsonify({
+            "status": "success",
+            "post_id": post_id,
+            "recorded": result["recorded"],
+            "reason": result["reason"],
+            "version": result["n"],
+        }), 200
 
     @app.route("/webhook/ghost/post-deleted", methods=["POST"])
     def receive_ghost_post_deleted():

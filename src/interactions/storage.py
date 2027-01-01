@@ -197,6 +197,38 @@ class InteractionDataStore:
                     "CREATE INDEX IF NOT EXISTS idx_received_wm_status "
                     "ON received_webmentions(status)"
                 )
+                # Writing proof: one signed, hash-linked fingerprint per content
+                # change (see writing_proof.proof), plus the post's latest
+                # status so proofs are only served for public posts.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS writing_proof_entries (
+                        post_id TEXT NOT NULL,
+                        n INTEGER NOT NULL,
+                        format TEXT NOT NULL,
+                        digest TEXT NOT NULL,
+                        words INTEGER NOT NULL,
+                        saved TEXT NOT NULL,
+                        recorded TEXT NOT NULL,
+                        previous TEXT NOT NULL,
+                        hash TEXT NOT NULL,
+                        signature TEXT NOT NULL,
+                        PRIMARY KEY (post_id, n)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS writing_proof_posts (
+                        post_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        url TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        visibility TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
         except sqlite3.Error as e:
             logger.error(f"Failed to initialize interactions database {self.db_path}: {e}")
 
@@ -579,3 +611,87 @@ class InteractionDataStore:
         except sqlite3.Error as e:
             logger.error(f"Failed to delete received webmention: source={source}, target={target}: {e}")
             return False
+
+    # ------------------------------------------------------------------
+    # Writing proof
+    # ------------------------------------------------------------------
+
+    _PROOF_ENTRY_COLUMNS = (
+        "post_id", "n", "format", "digest", "words", "saved",
+        "recorded", "previous", "hash", "signature",
+    )
+
+    def insert_proof_entry(self, entry: Dict[str, Any]) -> None:
+        """Append a signed writing proof entry.
+
+        Raises sqlite3.Error on failure: a silently dropped entry would break
+        the chain, so the caller must see it.
+        """
+        columns = ", ".join(self._PROOF_ENTRY_COLUMNS)
+        placeholders = ", ".join("?" for _ in self._PROOF_ENTRY_COLUMNS)
+        with self._connect() as conn:
+            conn.execute(
+                f"INSERT INTO writing_proof_entries ({columns}) VALUES ({placeholders})",
+                tuple(entry[c] for c in self._PROOF_ENTRY_COLUMNS),
+            )
+
+    def get_proof_entries(self, post_id: str) -> list[Dict[str, Any]]:
+        """Return a post's writing proof entries in chain order."""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT {', '.join(self._PROOF_ENTRY_COLUMNS)} FROM writing_proof_entries "
+                    "WHERE post_id = ? ORDER BY n",
+                    (post_id,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error as e:
+            logger.error(f"Failed to read writing proof entries for post_id={post_id}: {e}")
+            return []
+
+    def get_last_proof_entry(self, post_id: str) -> Optional[Dict[str, Any]]:
+        """Return the latest writing proof entry for a post, or None.
+
+        Raises sqlite3.Error on failure, so a read error can't restart the chain.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT {', '.join(self._PROOF_ENTRY_COLUMNS)} FROM writing_proof_entries "
+                "WHERE post_id = ? ORDER BY n DESC LIMIT 1",
+                (post_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def put_proof_post(self, post: Dict[str, Any]) -> None:
+        """Upsert the latest known title, URL, status and visibility of a post."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(post_id) DO UPDATE SET
+                    title = excluded.title,
+                    url = excluded.url,
+                    status = excluded.status,
+                    visibility = excluded.visibility,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    post["post_id"], post["title"], post["url"][:self._MAX_URL_LENGTH],
+                    post["status"], post["visibility"], post["updated_at"],
+                ),
+            )
+
+    def get_proof_post(self, post_id: str) -> Optional[Dict[str, Any]]:
+        """Return the stored status record for a post with a writing proof, or None."""
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT post_id, title, url, status, visibility, updated_at "
+                    "FROM writing_proof_posts WHERE post_id = ?",
+                    (post_id,),
+                ).fetchone()
+            return dict(row) if row else None
+        except sqlite3.Error as e:
+            logger.error(f"Failed to read writing proof post for post_id={post_id}: {e}")
+            return None
