@@ -177,6 +177,26 @@ it and check it with the steps below. It is sent with
 POSSE before reusing it and stop serving it as soon as the post is deleted
 or unpublished.
 
+## In the Ghost widget
+
+`widget/social-interactions.hbs` shows a **Writing history** box under the
+social engagement box when `posse_api_url` is set and POSSE has a history
+for the post. POSSE's URL is derived from `posse_api_url` by dropping
+`/api/interactions`. The box stays hidden for posts without one.
+
+- **Collapsed:** a badge, the number of signed versions, the word count, and
+  when the post was first and last saved. The badge reads **✓ Verified**,
+  **⚠ Edited since last record** (`live_match` is false) or
+  **✗ Not verified**.
+- **Expanded:** the widget downloads the signed log and **re-checks every
+  hash and Ed25519 signature in the reader's browser** with Web Crypto, so
+  the result doesn't rest on POSSE's word. Browsers without Ed25519 support
+  fall back to POSSE's own check, and the box says so. Below that, a table
+  lists each version (newest first) with its save time, word count and the
+  change from the previous version, plus a link to download the record.
+
+Copy the updated partial into the Ghost theme to deploy it.
+
 ## What is recorded
 
 For each save, POSSE compares the content with the post's latest entry:

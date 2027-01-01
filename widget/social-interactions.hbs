@@ -23,6 +23,30 @@
     </div>
     {{/if}}
 
+    {{!-- Writing history (signed record of saves). Hidden until POSSE has one for this post. --}}
+    {{#if @custom.posse_api_url}}
+    <div class="social-interactions-container writing-proof-box" hidden>
+        <h3>Writing history</h3>
+        <div id="writing-proof-widget" data-post-id="{{id}}" data-api-url="{{@custom.posse_api_url}}"></div>
+    </div>
+    <style>
+        .writing-proof-summary { display: flex; flex-wrap: wrap; align-items: center; gap: .5em .75em; }
+        .writing-proof-badge { display: inline-flex; align-items: center; gap: .3em; padding: .1em .6em; border: 1px solid currentColor; border-radius: 999px; font-size: .85em; font-weight: 600; }
+        .writing-proof-badge.is-verified { color: #2e7d32; }
+        .writing-proof-badge.is-warning { color: #b26a00; }
+        .writing-proof-badge.is-failed { color: #c62828; }
+        .writing-proof-range, .writing-proof-note { font-size: .9em; opacity: .75; }
+        .writing-proof-details { margin-top: .75em; }
+        .writing-proof-details > summary { cursor: pointer; }
+        .writing-proof-body { margin-top: .75em; font-size: .9em; }
+        .writing-proof-body ul { margin: 0 0 .75em; padding-left: 1.2em; }
+        .writing-proof-table-wrap { max-height: 18rem; overflow: auto; margin: .75em 0; }
+        .writing-proof-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+        .writing-proof-table th, .writing-proof-table td { padding: .25em .5em; border-bottom: 1px solid rgba(127, 127, 127, .25); text-align: left; }
+        .writing-proof-table .num { text-align: right; }
+    </style>
+    {{/if}}
+
     {{!-- Webmentions Section --}}
     <div id="webmentions-widget" data-target="{{url absolute="true"}}" data-domain="{{@custom.webmention_domain}}" data-reply-url="{{@custom.webmention_reply_url}}" data-posse-api-url="{{@custom.posse_api_url}}" data-webmention-api-url="{{@custom.webmention_api_url}}">
         <div class="webmentions-container">
@@ -1078,6 +1102,197 @@
             document.addEventListener('DOMContentLoaded', initBubblesVote);
         } else {
             initBubblesVote();
+        }
+    }
+
+    // ========================================
+    // Writing History (POSSE writing proof)
+    // ========================================
+    // Shows the signed record of this post's saves. Expanding the details
+    // downloads the signed log and re-checks every hash and Ed25519
+    // signature in the reader's browser (Web Crypto), falling back to POSSE's
+    // own check where the browser doesn't support Ed25519.
+    const proofWidget = document.getElementById('writing-proof-widget');
+
+    if (proofWidget) {
+        const proofBox = proofWidget.closest('.writing-proof-box');
+        const proofPostId = proofWidget.dataset.postId;
+        // posse_api_url points at <posse>/api/interactions; the proof API sits beside it.
+        const proofBase = (proofWidget.dataset.apiUrl || '').replace(/\/api\/interactions\/?$/, '');
+        const SIGNED_FIELDS = ['digest', 'format', 'n', 'post_id', 'previous', 'recorded', 'saved', 'words'];
+        const GENESIS = '0'.repeat(64);
+
+        function el(tag, className, text) {
+            const node = document.createElement(tag);
+            if (className) node.className = className;
+            if (text !== undefined) node.textContent = text;
+            return node;
+        }
+
+        function formatDateTime(iso) {
+            const date = new Date(iso);
+            if (isNaN(date)) return '';
+            return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+        }
+
+        function plural(count, word) {
+            return `${count.toLocaleString()} ${word}${count === 1 ? '' : 's'}`;
+        }
+
+        function hexToBytes(hex) {
+            if (typeof hex !== 'string' || !/^([0-9a-f]{2})*$/.test(hex)) throw new Error('bad hex');
+            const bytes = new Uint8Array(hex.length / 2);
+            for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+            return bytes;
+        }
+
+        function bytesToHex(buffer) {
+            return Array.from(new Uint8Array(buffer), b => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        // Same bytes as Python's json.dumps(sort_keys=True, separators=(",", ":"))
+        // for these fields, which are all ASCII strings and integers.
+        function canonicalJson(entry) {
+            return '{' + SIGNED_FIELDS.map(k => `${JSON.stringify(k)}:${JSON.stringify(entry[k])}`).join(',') + '}';
+        }
+
+        // Returns true/false, or null when the browser can't verify Ed25519.
+        async function verifyInBrowser(log) {
+            if (!window.crypto || !window.crypto.subtle || !log.public_key) return null;
+            let key;
+            try {
+                key = await crypto.subtle.importKey(
+                    'jwk', { kty: 'OKP', crv: 'Ed25519', x: log.public_key.x },
+                    { name: 'Ed25519' }, false, ['verify']
+                );
+            } catch (e) {
+                return null;
+            }
+            try {
+                let previous = GENESIS;
+                for (let i = 0; i < log.entries.length; i++) {
+                    const entry = log.entries[i];
+                    if (entry.n !== i + 1 || entry.previous !== previous) return false;
+                    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalJson(entry)));
+                    if (bytesToHex(hash) !== entry.hash) return false;
+                    const ok = await crypto.subtle.verify(
+                        { name: 'Ed25519' }, key, hexToBytes(entry.signature), new Uint8Array(hash)
+                    );
+                    if (!ok) return false;
+                    previous = entry.hash;
+                }
+                return log.entries.length > 0;
+            } catch (e) {
+                return false;
+            }
+        }
+
+        async function fetchJson(path) {
+            try {
+                const response = await fetch(`${proofBase}${path}`);
+                if (!response.ok) return null;
+                return await response.json();
+            } catch (error) {
+                console.error('Failed to fetch writing history:', error);
+                return null;
+            }
+        }
+
+        function badgeFor(summary) {
+            if (!summary.verified) return el('span', 'writing-proof-badge is-failed', '✗ Not verified');
+            if (summary.live_match === false) return el('span', 'writing-proof-badge is-warning', '⚠ Edited since last record');
+            return el('span', 'writing-proof-badge is-verified', '✓ Verified');
+        }
+
+        function renderDetails(body, summary, log, browserCheck) {
+            const facts = el('ul');
+            if (browserCheck === true) {
+                facts.append(el('li', '', 'Every signature and link in the record was checked in your browser.'));
+            } else if (browserCheck === false) {
+                facts.append(el('li', '', 'Your browser found a signature or link in the record that does not check out.'));
+            } else {
+                facts.append(el('li', '', summary.verified
+                    ? 'POSSE checked every signature and link in the record. (Your browser can\'t check Ed25519 signatures itself.)'
+                    : 'POSSE found a signature or link in the record that does not check out.'));
+            }
+            if (summary.live_match === true) {
+                facts.append(el('li', '', 'The published post matches the last recorded version.'));
+            } else if (summary.live_match === false) {
+                facts.append(el('li', '', 'The published post differs from the last recorded version.'));
+            }
+
+            const table = el('table', 'writing-proof-table');
+            const head = el('tr');
+            head.append(el('th', '', 'Version'), el('th', '', 'Saved'), el('th', 'num', 'Words'), el('th', 'num', 'Change'));
+            table.append(head);
+            const entries = log.entries;
+            for (let i = entries.length - 1; i >= 0; i--) {
+                const entry = entries[i];
+                const delta = i > 0 ? entry.words - entries[i - 1].words : entry.words;
+                const row = el('tr');
+                row.append(
+                    el('td', '', `#${entry.n}`),
+                    el('td', '', formatDateTime(entry.saved)),
+                    el('td', 'num', entry.words.toLocaleString()),
+                    el('td', 'num', delta === 0 ? '±0' : `${delta > 0 ? '+' : '−'}${Math.abs(delta).toLocaleString()}`)
+                );
+                table.append(row);
+            }
+            const tableWrap = el('div', 'writing-proof-table-wrap');
+            tableWrap.append(table);
+
+            const note = el('p', 'writing-proof-note',
+                'A signed, hash-linked record of every save of this post, holding a fingerprint of the text, '
+                + 'not the text itself. It shows how the post grew over time; it does not show who wrote it. ');
+            const download = el('a', '', 'Download the signed record (JSON)');
+            download.href = `${proofBase}${summary.log_url}`;
+            download.rel = 'noopener';
+            note.append(download);
+
+            body.replaceChildren(facts, tableWrap, note);
+        }
+
+        function renderProof(summary) {
+            const headline = el('div', 'writing-proof-summary');
+            headline.append(
+                badgeFor(summary),
+                el('span', '', `${plural(summary.versions, 'signed version')} · ${plural(summary.words, 'word')}`)
+            );
+            const range = el('div', 'writing-proof-range',
+                `Written ${formatDateTime(summary.first_saved)} – ${formatDateTime(summary.last_saved)}`);
+
+            const details = el('details', 'writing-proof-details');
+            details.append(el('summary', '', 'Show the writing history'));
+            const body = el('div', 'writing-proof-body', 'Loading…');
+            details.append(body);
+
+            let loaded = false;
+            details.addEventListener('toggle', async () => {
+                if (!details.open || loaded) return;
+                loaded = true;
+                const log = await fetchJson(summary.log_url);
+                if (!log || !Array.isArray(log.entries)) {
+                    body.textContent = 'The writing history could not be loaded.';
+                    loaded = false;
+                    return;
+                }
+                renderDetails(body, summary, log, await verifyInBrowser(log));
+            });
+
+            proofWidget.replaceChildren(headline, range, details);
+            if (proofBox) proofBox.hidden = false;
+        }
+
+        async function initWritingProof() {
+            if (!proofPostId || !proofBase) return;
+            const summary = await fetchJson(`/api/proof/${encodeURIComponent(proofPostId)}`);
+            if (summary && summary.versions > 0) renderProof(summary);
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', initWritingProof);
+        } else {
+            initWritingProof();
         }
     }
 })();
