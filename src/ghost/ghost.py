@@ -1863,7 +1863,14 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
 
     LIVE_TEXT_TTL_SECONDS = 300
+    # A failed lookup is retried soon, so one timeout doesn't hide the live
+    # comparison for long.
+    LIVE_TEXT_FAILURE_TTL_SECONDS = 15
     LIVE_TEXT_CACHE_SIZE = 256
+    # (post_id, chain fingerprint, trusted key ids) -> verified. Keyed by the
+    # content of every entry, so any change to the chain is re-checked.
+    verified_cache: "OrderedDict[tuple[str, str, tuple[str, ...]], bool]" = OrderedDict()
+    VERIFIED_CACHE_SIZE = 256
     # The Content API is called while a widget request waits: keep it short.
     LIVE_POST_TIMEOUT_SECONDS = 5
 
@@ -1887,11 +1894,38 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             if post:
                 text = canonical_content(post.get("title"), post.get("html"))["text"]
 
-        live_text_cache[post_id] = (now + LIVE_TEXT_TTL_SECONDS, text)
+        ttl = LIVE_TEXT_TTL_SECONDS if text is not None else LIVE_TEXT_FAILURE_TTL_SECONDS
+        live_text_cache[post_id] = (now + ttl, text)
         live_text_cache.move_to_end(post_id)
         while len(live_text_cache) > LIVE_TEXT_CACHE_SIZE:
             live_text_cache.popitem(last=False)
         return text
+
+    def _trusted_keys(keys: Dict[str, bytes]) -> Dict[str, bytes]:
+        """The current signing key plus the configured retired keys.
+
+        The key table lives in the same database as the entries, so it only
+        supplies the bytes of keys trusted by configuration.
+        """
+        signer = current_app.config["WRITING_PROOF_SIGNER"]
+        trusted_ids = current_app.config.get("WRITING_PROOF_TRUSTED_KEY_IDS", frozenset())
+        trusted = {k: v for k, v in keys.items() if k in trusted_ids}
+        trusted[signer.key_id] = signer.public_key_bytes
+        return trusted
+
+    def _chain_verified(post_id: str, entries, keys: Dict[str, bytes]) -> bool:
+        from writing_proof import chain_fingerprint, verify_entries
+
+        trusted = _trusted_keys(keys)
+        cache_key = (post_id, chain_fingerprint(entries), tuple(sorted(trusted)))
+        if cache_key in verified_cache:
+            verified_cache.move_to_end(cache_key)
+            return verified_cache[cache_key]
+        verified = not verify_entries(entries, trusted)
+        verified_cache[cache_key] = verified
+        while len(verified_cache) > VERIFIED_CACHE_SIZE:
+            verified_cache.popitem(last=False)
+        return verified
 
     def _public_proof(post_id: str):
         """Return (post record, entries, keys) for a published, public post, else None.
@@ -1926,10 +1960,12 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         """Summary of a post's signed writing history, for the Ghost widget.
 
         404 unless writing proof is enabled and the post is published and
-        public. ``verified`` re-checks the whole chain; ``live_match`` compares
-        the latest fingerprint with the live post under the latest salt (null
-        when the Ghost Content API isn't configured or the post couldn't be
-        read).
+        public. ``verified`` checks the whole chain against the trusted keys
+        (the current one and ``writing_proof.trusted_key_ids``); ``live_match``
+        compares the latest fingerprint with the live post under the latest
+        salt (null when the Ghost Content API isn't configured, the post
+        couldn't be read, or the latest save holds content shown only to some
+        visitors, which the Content API leaves out).
         """
         from writing_proof import summarize
 
@@ -1948,7 +1984,8 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             return jsonify({"error": "Not found"}), 404
         post, entries, keys = proof
 
-        summary = summarize(entries, keys, _live_post_text(post_id))
+        live_text = None if post["gated"] else _live_post_text(post_id)
+        summary = summarize(entries, _chain_verified(post_id, entries, keys), live_text)
         summary.update({
             "post_id": post_id,
             "key_ids": sorted({e["key_id"] for e in entries}),

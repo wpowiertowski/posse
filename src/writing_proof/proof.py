@@ -453,14 +453,27 @@ def verify_entries(entries: List[Mapping[str, Any]], public_keys: Mapping[str, b
     return problems
 
 
-def summarize(entries: List[Mapping[str, Any]], public_keys: Mapping[str, bytes],
+def chain_fingerprint(entries: List[Mapping[str, Any]]) -> str:
+    """SHA-256 over every entry's signed fields, hash and signature.
+
+    Any change to a stored entry changes it, so a verification result can be
+    cached under it without re-checking every signature on each request.
+    """
+    digest = hashlib.sha256()
+    for entry in entries:
+        fields = {k: entry.get(k) for k in SIGNED_FIELDS + ("hash", "signature")}
+        digest.update(_canonical_bytes(fields) + b"\n")
+    return digest.hexdigest()
+
+
+def summarize(entries: List[Mapping[str, Any]], verified: bool,
               live_text: Optional[str]) -> Dict[str, Any]:
     """Summarize a non-empty chain for display.
 
-    ``verified`` is True when the whole chain checks out against the keys.
+    ``verified`` is the result of verify_entries against the trusted keys.
     ``live_match`` compares the latest fingerprint with ``live_text`` (the
     live post's canonical content, see canonical_content) under the latest
-    entry's salt, or is None when the live post couldn't be read.
+    entry's salt, or is None when the live post couldn't be compared.
     """
     first, last = entries[0], entries[-1]
     return {
@@ -471,6 +484,6 @@ def summarize(entries: List[Mapping[str, Any]], public_keys: Mapping[str, bytes]
         "last_saved": last["saved"],
         "first_recorded": first["recorded"],
         "last_recorded": last["recorded"],
-        "verified": not verify_entries(entries, public_keys),
+        "verified": verified,
         "live_match": None if live_text is None else salted_digest(last["salt"], live_text) == last["digest"],
     }

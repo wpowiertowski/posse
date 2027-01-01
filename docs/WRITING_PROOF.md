@@ -114,20 +114,26 @@ A summary for the Ghost widget. Like `/api/interactions`, it is restricted to
   "last_recorded": "2027-01-01T11:58:40.391Z",
   "verified": true,
   "live_match": true,
-  "key_ids": ["3f2a9c0b1d4e5f60"],
+  "key_ids": ["3f2a9c0b1d4e5f60a1b2c3d4e5f60718"],
   "log_url": "/api/proof/695c4286fc6853000152b1fc/log"
 }
 ```
 
-- `verified`: the whole chain checks out against the keys POSSE holds
-  (see [what that guarantees](#what-the-signatures-do-and-dont-guarantee)).
+- `verified`: the whole chain checks out against the keys POSSE trusts: its
+  current key and the ids in `writing_proof.trusted_key_ids`, never a key
+  found only in the database (see
+  [what that guarantees](#what-the-signatures-do-and-dont-guarantee)). The
+  result is cached until any entry changes.
 - `live_match`: the live post, fetched through the Ghost Content API
   (`ghost.content_api`, with a 5-second timeout) and fingerprinted with the
   latest entry's salt, matches the latest entry. The live content is cached
-  for 5 minutes, or until the next recorded save. It is `null` when the
-  Content API isn't configured or the post couldn't be read. `false` means
-  the live post differs from the last recorded save, for example because it
-  was edited while the webhooks were off.
+  for 5 minutes, or until the next recorded save; a failed lookup is retried
+  after 15 seconds. It is `null` when the Content API isn't configured, the
+  post couldn't be read, or the latest save contains cards shown only to
+  some visitors (Ghost's `kg-gated-block` markers), which the anonymous
+  Content API leaves out. `false` means the live post differs from the last
+  recorded save, for example because it was edited while the webhooks were
+  off.
 - `key_ids`: the keys that signed this history.
 
 The response is `Cache-Control: private`, so shared caches don't serve it
@@ -144,7 +150,7 @@ a JWK:
   "post_id": "695c4286fc6853000152b1fc",
   "title": "…",
   "url": "https://yourblog.com/…/",
-  "public_keys": [{"kty": "OKP", "crv": "Ed25519", "x": "<base64url>", "kid": "3f2a9c0b1d4e5f60"}],
+  "public_keys": [{"kty": "OKP", "crv": "Ed25519", "x": "<base64url>", "kid": "3f2a9c0b1d4e5f60a1b2c3d4e5f60718"}],
   "entries": [ { "format": "posse-proof-v1", "n": 1, … }, …, { …, "salt": "<64 hex>" } ]
 }
 ```

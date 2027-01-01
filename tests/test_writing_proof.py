@@ -615,13 +615,16 @@ class TestPostSavedWebhook:
 # ---------------------------------------------------------------------------
 
 
-def _api_app(tmp_path, ghost_api_client=None, referrers=None, enabled=True):
+def _api_app(tmp_path, ghost_api_client=None, referrers=None, enabled=True, trusted_key_ids=None):
     security = {"ghost_webhook_secret": SECRET}
     if referrers:
         security["allowed_referrers"] = referrers
+    proof = {"enabled": enabled}
+    if trusted_key_ids:
+        proof["trusted_key_ids"] = trusted_key_ids
     config = {
         "interactions": {"cache_directory": str(tmp_path)},
-        "writing_proof": {"enabled": enabled},
+        "writing_proof": proof,
         "security": security,
     }
     app = create_app(Queue(), config=config, ghost_api_client=ghost_api_client)
@@ -705,9 +708,9 @@ class TestProofApi:
         assert salted_digest(entries[-1]["salt"], "Post\n\none two three") == entries[-1]["digest"]
 
     def test_history_survives_key_change(self, tmp_path):
-        app = _api_app(tmp_path)
-        store = _write_history(app)
         other = ProofSigner(Ed25519PrivateKey.generate())
+        app = _api_app(tmp_path, trusted_key_ids=[other.key_id])
+        store = _write_history(app)
         record_save(store, other, _post("<p>one two three four</p>", title="Post",
                                         updated_at="2027-01-01T10:03:00.000Z", status="published"))
         with app.test_client() as client:
@@ -716,6 +719,77 @@ class TestProofApi:
         assert summary["verified"] is True and summary["versions"] == 4
         assert sorted(summary["key_ids"]) == sorted([app.config["WRITING_PROOF_SIGNER"].key_id, other.key_id])
         assert sorted(k["kid"] for k in log["public_keys"]) == summary["key_ids"]
+
+    def test_key_only_in_the_database_is_not_trusted(self, tmp_path):
+        # Someone with database access but not the key file adds a key and
+        # re-signs the chain: POSSE must not call it verified.
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        forger = ProofSigner(Ed25519PrivateKey.generate())
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("DELETE FROM writing_proof_entries")
+        for i, text in enumerate(["<p>one</p>", "<p>one two</p>", "<p>one two three</p>"]):
+            record_save(store, forger, _post(text, title="Post", updated_at=f"2027-01-01T10:0{i + 5}:00.000Z",
+                                             status="published"))
+        assert forger.key_id in store.get_proof_keys()
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+
+    def test_unreadable_key_row_does_not_break_summary(self, tmp_path):
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("INSERT INTO writing_proof_keys (key_id, public_key) VALUES ('bad', 'zz')")
+        with app.test_client() as client:
+            resp = client.get(f"/api/proof/{POST_ID}")
+        assert resp.status_code == 200 and resp.get_json()["verified"] is True
+
+    def test_gated_post_has_no_live_match(self, tmp_path):
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        store = InteractionDataStore(app.config["INTERACTIONS_STORAGE_PATH"])
+        record_save(store, app.config["WRITING_PROOF_SIGNER"],
+                    _post('<p>one</p><!--kg-gated-block:begin nonMember:false--><p>paid</p>'
+                          '<!--kg-gated-block:end-->', title="Post", status="published"))
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
+        ghost.get_post_by_id.assert_not_called()
+
+    def test_failed_live_lookup_is_retried_soon(self, tmp_path, monkeypatch):
+        ghost = _ghost_client()
+        ghost.get_post_by_id.return_value = None
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        clock = [1_000_000.0]
+        monkeypatch.setattr("ghost.ghost.time.time", lambda: clock[0])
+        with app.test_client() as client:
+            client.get(f"/api/proof/{POST_ID}")
+            clock[0] += 5
+            client.get(f"/api/proof/{POST_ID}")
+            assert ghost.get_post_by_id.call_count == 1
+            clock[0] += 15
+            ghost.get_post_by_id.return_value = {"id": POST_ID, "title": "Post", "html": "<p>one two three</p>"}
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+        assert ghost.get_post_by_id.call_count == 2
+
+    def test_verification_is_cached_until_the_chain_changes(self, tmp_path, monkeypatch):
+        import writing_proof
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        calls = []
+        real = writing_proof.verify_entries
+        monkeypatch.setattr(writing_proof, "verify_entries", lambda *a: calls.append(1) or real(*a))
+        import sqlite3
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is True
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is True
+            assert len(calls) == 1
+            with sqlite3.connect(store.db_path) as conn:
+                conn.execute("UPDATE writing_proof_entries SET words = 999 WHERE post_id = ? AND n = 2", (POST_ID,))
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+        assert len(calls) == 2
 
     def test_live_match(self, tmp_path):
         ghost = _ghost_client()
