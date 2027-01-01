@@ -1027,7 +1027,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         Point Ghost's "Post created" and "Post updated" webhooks here. Ghost
         sends these for drafts as well as published posts, on every save. Each
         save whose content changed becomes one signed, hash-linked entry
-        holding a fingerprint of the content (never the text); see
+        holding a salted fingerprint of the content (never the text); see
         writing_proof.proof. Saves never trigger syndication.
 
         Requires a Ghost webhook secret: without one, anyone could inject saves
@@ -1035,7 +1035,8 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
 
         Success Response (200):
             {"status": "success", "post_id": "...", "recorded": true,
-             "reason": "changed" | "unchanged" | "stale", "version": 12}
+             "reason": "changed" | "unchanged" | "stale" | "deleted",
+             "version": 12}
         """
         signer = current_app.config.get("WRITING_PROOF_SIGNER")
         if signer is None:
@@ -1051,17 +1052,22 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         if not request.is_json:
             return jsonify({"error": "Content-Type must be application/json"}), 400
 
-        try:
-            payload = request.get_json()
-            validate_ghost_post(payload)
-        except GhostPostValidationError as e:
-            logger.error(f"Writing proof payload validation failed: {e}")
+        # Only the fields the history uses are checked: the full post schema
+        # rejects drafts (Ghost sends null excerpts and comment ids for them).
+        payload = request.get_json(silent=True)
+        post = payload.get("post") if isinstance(payload, dict) else None
+        post_data = post.get("current") if isinstance(post, dict) else None
+        if not isinstance(post_data, dict):
             return jsonify({"status": "error", "message": "Invalid Ghost post payload"}), 400
-
-        post_data = payload["post"]["current"]
-        post_id = post_data["id"]
-        if not validate_ghost_post_id(post_id):
+        post_id = post_data.get("id")
+        if not isinstance(post_id, str) or not validate_ghost_post_id(post_id):
             return jsonify({"status": "error", "message": "Invalid post ID"}), 400
+        for field in ("status", "visibility", "updated_at"):
+            if not isinstance(post_data.get(field), str) or not post_data[field]:
+                return jsonify({"status": "error", "message": f"Missing {field}"}), 400
+        for field in ("title", "html", "url"):
+            if post_data.get(field) is not None and not isinstance(post_data[field], str):
+                return jsonify({"status": "error", "message": f"Invalid {field}"}), 400
 
         try:
             from interactions.storage import InteractionDataStore
@@ -1147,7 +1153,8 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
                 }), 400
 
             # Stop serving the post's writing history; the signed chain is kept.
-            if post_id != "unknown":
+            # Only for signed requests: otherwise anyone could hide a history.
+            if post_id != "unknown" and current_app.config.get("GHOST_WEBHOOK_SECRET"):
                 try:
                     from interactions.storage import InteractionDataStore
                     InteractionDataStore(

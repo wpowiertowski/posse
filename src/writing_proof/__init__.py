@@ -1,23 +1,29 @@
 """Signed writing history for Ghost posts.
 
-Every Ghost save POSSE receives is recorded as a fingerprint (no text) in a
-per-post hash chain signed with an Ed25519 key. See docs/WRITING_PROOF.md.
+Every Ghost save POSSE receives is recorded as a salted fingerprint (no text)
+in a per-post hash chain signed with an Ed25519 key. See docs/WRITING_PROOF.md.
 """
 
 from writing_proof.proof import (
     FORMAT,
     ProofSigner,
-    content_fingerprint,
+    canonical_content,
+    fingerprint,
     load_signer,
+    public_jwk,
     record_save,
+    salted_digest,
     verify_entries,
 )
 
 __all__ = [
     "FORMAT",
     "ProofSigner",
-    "content_fingerprint",
+    "canonical_content",
+    "fingerprint",
     "load_signer",
+    "public_jwk",
     "record_save",
+    "salted_digest",
     "verify_entries",
 ]

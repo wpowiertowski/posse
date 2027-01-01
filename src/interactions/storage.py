@@ -206,6 +206,7 @@ class InteractionDataStore:
                         post_id TEXT NOT NULL,
                         n INTEGER NOT NULL,
                         format TEXT NOT NULL,
+                        key_id TEXT NOT NULL,
                         digest TEXT NOT NULL,
                         words INTEGER NOT NULL,
                         saved TEXT NOT NULL,
@@ -213,7 +214,19 @@ class InteractionDataStore:
                         previous TEXT NOT NULL,
                         hash TEXT NOT NULL,
                         signature TEXT NOT NULL,
+                        salt TEXT NOT NULL,
                         PRIMARY KEY (post_id, n)
+                    )
+                    """
+                )
+                # Every public key that has signed an entry, so histories
+                # stay verifiable after the signing key changes.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS writing_proof_keys (
+                        key_id TEXT PRIMARY KEY,
+                        public_key TEXT NOT NULL,
+                        first_used TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                     )
                     """
                 )
@@ -617,8 +630,8 @@ class InteractionDataStore:
     # ------------------------------------------------------------------
 
     _PROOF_ENTRY_COLUMNS = (
-        "post_id", "n", "format", "digest", "words", "saved",
-        "recorded", "previous", "hash", "signature",
+        "post_id", "n", "format", "key_id", "digest", "words", "saved",
+        "recorded", "previous", "hash", "signature", "salt",
     )
 
     def insert_proof_entry(self, entry: Dict[str, Any]) -> None:
@@ -703,3 +716,23 @@ class InteractionDataStore:
                 "UPDATE writing_proof_posts SET status = 'deleted' WHERE post_id = ?",
                 (post_id,),
             )
+
+    def put_proof_key(self, key_id: str, public_key_hex: str) -> None:
+        """Remember a signing public key (raw bytes as hex); no-op if known."""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO writing_proof_keys (key_id, public_key) VALUES (?, ?)",
+                (key_id, public_key_hex),
+            )
+
+    def get_proof_keys(self) -> Dict[str, bytes]:
+        """Return every known signing public key as ``{key_id: raw bytes}``."""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT key_id, public_key FROM writing_proof_keys ORDER BY first_used, key_id"
+                ).fetchall()
+            return {row["key_id"]: bytes.fromhex(row["public_key"]) for row in rows}
+        except sqlite3.Error as e:
+            logger.error(f"Failed to read writing proof keys: {e}")
+            return {}

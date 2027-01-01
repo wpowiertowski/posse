@@ -16,8 +16,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ghost.ghost import create_app
 from interactions.storage import InteractionDataStore
-from writing_proof import FORMAT, ProofSigner, content_fingerprint, load_signer, record_save, verify_entries
-from writing_proof.proof import GENERATED_KEY_FILENAME, GENESIS_PREVIOUS, html_to_text
+from writing_proof import (
+    FORMAT,
+    ProofSigner,
+    canonical_content,
+    fingerprint,
+    load_signer,
+    record_save,
+    salted_digest,
+    verify_entries,
+)
+from writing_proof.proof import GENERATED_KEY_FILENAME, GENESIS_PREVIOUS, entry_hash, html_to_text
 
 POST_ID = "695c4286fc6853000152b1fc"
 SECRET = "proof-test-secret"
@@ -50,6 +59,13 @@ def signer():
     return ProofSigner(Ed25519PrivateKey.generate())
 
 
+def _keys(*signers):
+    return {s.key_id: s.public_key_bytes for s in signers}
+
+
+SALT = "ab" * 32
+
+
 # ---------------------------------------------------------------------------
 # Fingerprinting
 # ---------------------------------------------------------------------------
@@ -64,24 +80,29 @@ class TestFingerprint:
         assert html_to_text(html) == "a & b c d"
 
     def test_whitespace_only_changes_keep_digest(self):
-        a = content_fingerprint("Title", "<p>one two</p>\n<p>three</p>")
-        b = content_fingerprint("  Title ", "<p>one   two</p><p>three</p>")
+        a = fingerprint("Title", "<p>one two</p>\n<p>three</p>", SALT)
+        b = fingerprint("  Title ", "<p>one   two</p><p>three</p>", SALT)
         assert a == b
         assert a["words"] == 3
 
     def test_title_and_body_changes_change_digest(self):
-        base = content_fingerprint("Title", "<p>text</p>")
-        assert content_fingerprint("Other", "<p>text</p>")["digest"] != base["digest"]
-        assert content_fingerprint("Title", "<p>text!</p>")["digest"] != base["digest"]
+        base = fingerprint("Title", "<p>text</p>", SALT)
+        assert fingerprint("Other", "<p>text</p>", SALT)["digest"] != base["digest"]
+        assert fingerprint("Title", "<p>text!</p>", SALT)["digest"] != base["digest"]
 
-    def test_digest_is_documented_sha256(self):
-        expected = hashlib.sha256("Title\n\none two".encode()).hexdigest()
-        assert content_fingerprint("Title", "<p>one</p><p>two</p>")["digest"] == expected
+    def test_salt_changes_digest(self):
+        assert fingerprint("T", "<p>x</p>", SALT)["digest"] != fingerprint("T", "<p>x</p>", "cd" * 32)["digest"]
+
+    def test_digest_is_documented_salted_sha256(self):
+        expected = hashlib.sha256(bytes.fromhex(SALT) + "Title\n\none two".encode()).hexdigest()
+        assert canonical_content("Title", "<p>one</p><p>two</p>")["text"] == "Title\n\none two"
+        assert fingerprint("Title", "<p>one</p><p>two</p>", SALT)["digest"] == expected
+        assert salted_digest(SALT, "Title\n\none two") == expected
 
     def test_empty_draft(self):
-        fp = content_fingerprint("", None)
+        fp = fingerprint("", None, SALT)
         assert fp["words"] == 0
-        assert fp["digest"] == hashlib.sha256(b"\n\n").hexdigest()
+        assert fp["digest"] == hashlib.sha256(bytes.fromhex(SALT) + b"\n\n").hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +119,16 @@ class TestRecordSave:
         assert entry["words"] == 2
         assert entry["saved"] == "2027-01-01T10:00:00.000Z"
         assert entry["recorded"].endswith("Z")
-        assert verify_entries([entry], signer.public_key_bytes) == []
+        assert entry["key_id"] == signer.key_id
+        assert entry["digest"] == salted_digest(entry["salt"], "Draft\n\nHello world")
+        assert verify_entries([entry], _keys(signer)) == []
+        assert store.get_proof_keys() == _keys(signer)
+
+    def test_each_entry_has_its_own_salt(self, store, signer):
+        record_save(store, signer, _post("<p>one</p>"))
+        record_save(store, signer, _post("<p>two</p>", updated_at="2027-01-01T10:01:00.000Z"))
+        salts = [e["salt"] for e in store.get_proof_entries(POST_ID)]
+        assert len(set(salts)) == 2 and all(len(bytes.fromhex(x)) == 32 for x in salts)
 
     def test_unchanged_content_adds_no_entry_but_updates_status(self, store, signer):
         record_save(store, signer, _post())
@@ -116,7 +146,7 @@ class TestRecordSave:
         assert [e["words"] for e in entries] == [1, 2, 3]
         assert entries[1]["previous"] == entries[0]["hash"]
         assert entries[2]["previous"] == entries[1]["hash"]
-        assert verify_entries(entries, signer.public_key_bytes) == []
+        assert verify_entries(entries, _keys(signer)) == []
 
     def test_out_of_order_save_is_ignored(self, store, signer):
         record_save(store, signer, _post("<p>new</p>", title="New", updated_at="2027-01-01T10:05:00.000Z"))
@@ -124,6 +154,33 @@ class TestRecordSave:
         assert result == {"recorded": False, "reason": "stale", "n": 1}
         assert len(store.get_proof_entries(POST_ID)) == 1
         assert store.get_proof_post(POST_ID)["title"] == "New"
+
+    def test_late_save_cannot_roll_back_status(self, store, signer):
+        # Published at 10:05 with the same content, then a draft save from
+        # 10:03 arrives late: the post must stay published.
+        record_save(store, signer, _post(updated_at="2027-01-01T10:00:00.000Z"))
+        record_save(store, signer, _post(updated_at="2027-01-01T10:05:00.000Z", status="published"))
+        result = record_save(store, signer, _post(updated_at="2027-01-01T10:03:00.000Z", status="draft"))
+        assert result["reason"] == "stale"
+        assert store.get_proof_post(POST_ID)["status"] == "published"
+
+    def test_save_after_delete_is_ignored(self, store, signer):
+        record_save(store, signer, _post(status="published"))
+        store.mark_proof_post_deleted(POST_ID)
+        result = record_save(store, signer, _post("<p>new</p>", updated_at="2027-01-01T11:00:00.000Z",
+                                                  status="published"))
+        assert result == {"recorded": False, "reason": "deleted", "n": 1}
+        assert store.get_proof_post(POST_ID)["status"] == "deleted"
+        assert len(store.get_proof_entries(POST_ID)) == 1
+
+    def test_key_change_keeps_history_verifiable(self, store, signer):
+        other = ProofSigner(Ed25519PrivateKey.generate())
+        record_save(store, signer, _post("<p>one</p>"))
+        record_save(store, other, _post("<p>two</p>", updated_at="2027-01-01T10:01:00.000Z"))
+        entries = store.get_proof_entries(POST_ID)
+        assert [e["key_id"] for e in entries] == [signer.key_id, other.key_id]
+        assert store.get_proof_keys() == _keys(signer, other)
+        assert verify_entries(entries, store.get_proof_keys()) == []
 
     def test_recorded_time_uses_utc(self, store, signer):
         now = datetime(2027, 1, 1, 12, 30, 0, 123000, tzinfo=timezone.utc)
@@ -140,23 +197,32 @@ class TestVerifyEntries:
 
     def test_edited_field_breaks_hash(self, chain, signer):
         chain[1]["words"] = 99
-        assert any("hash does not match" in p for p in verify_entries(chain, signer.public_key_bytes))
+        assert any("hash does not match" in p for p in verify_entries(chain, _keys(signer)))
 
     def test_removed_entry_breaks_chain(self, chain, signer):
-        problems = verify_entries([chain[0], chain[2]], signer.public_key_bytes)
+        problems = verify_entries([chain[0], chain[2]], _keys(signer))
         assert any("does not link" in p for p in problems)
         assert any("position is 3" in p for p in problems)
 
     def test_rehashed_forgery_fails_signature(self, chain, signer):
-        from writing_proof.proof import entry_hash
         chain[2]["words"] = 1000
         chain[2]["hash"] = entry_hash(chain[2])
-        assert any("signature does not verify" in p for p in verify_entries(chain, signer.public_key_bytes))
+        assert any("signature does not verify" in p for p in verify_entries(chain, _keys(signer)))
 
-    def test_other_key_fails(self, chain):
+    def test_salt_is_not_signed(self, chain, signer):
+        chain[0]["salt"] = "00" * 32
+        assert verify_entries(chain, _keys(signer)) == []
+
+    def test_unknown_key_fails(self, chain):
         other = ProofSigner(Ed25519PrivateKey.generate())
-        problems = verify_entries(chain, other.public_key_bytes)
-        assert len([p for p in problems if "signature" in p]) == 3
+        problems = verify_entries(chain, _keys(other))
+        assert len([p for p in problems if "is unknown" in p]) == 3
+
+    def test_key_under_wrong_id_fails(self, chain, signer):
+        other = ProofSigner(Ed25519PrivateKey.generate())
+        problems = verify_entries(chain, {signer.key_id: other.public_key_bytes})
+        assert any("id does not match the key" in p for p in problems)
+        assert len([p for p in problems if "is unknown" in p]) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +253,18 @@ class TestLoadSigner:
                                            serialization.NoEncryption()))
         with pytest.raises(ValueError):
             load_signer(str(path), str(tmp_path))
+
+    def test_rejects_passphrase_protected_key(self, tmp_path):
+        key = Ed25519PrivateKey.generate()
+        path = tmp_path / "locked.pem"
+        path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.BestAvailableEncryption(b"secret")))
+        with pytest.raises(ValueError):
+            load_signer(str(path), str(tmp_path))
+
+    def test_generation_leaves_no_temporary_files(self, tmp_path):
+        load_signer(None, str(tmp_path))
+        assert sorted(p.name for p in tmp_path.iterdir()) == [GENERATED_KEY_FILENAME]
 
     def test_missing_configured_key_file_raises(self, tmp_path):
         with pytest.raises(OSError):
@@ -235,12 +313,19 @@ class TestPostSavedWebhook:
         assert r1.status_code == 200 and r1.get_json()["version"] == 1
         assert r2.get_json() == {"status": "success", "post_id": POST_ID, "recorded": True,
                                  "reason": "changed", "version": 2}
-        entries = InteractionDataStore(str(tmp_path)).get_proof_entries(POST_ID)
-        assert verify_entries(entries, app.config["WRITING_PROOF_SIGNER"].public_key_bytes) == []
+        store = InteractionDataStore(str(tmp_path))
+        assert verify_entries(store.get_proof_entries(POST_ID), store.get_proof_keys()) == []
 
     def test_empty_new_draft(self, tmp_path):
         with _app(tmp_path).test_client() as client:
             resp = _signed_post(client, {"post": {"current": _post(html=None, title="(Untitled)")}})
+        assert resp.status_code == 200 and resp.get_json()["recorded"] is True
+
+    def test_accepts_draft_fields_the_post_schema_rejects(self, tmp_path):
+        post = _post(html=None, title="")
+        post.update({"excerpt": None, "comment_id": None, "custom_excerpt": None, "feature_image": None})
+        with _app(tmp_path).test_client() as client:
+            resp = _signed_post(client, {"post": {"current": post}})
         assert resp.status_code == 200 and resp.get_json()["recorded"] is True
 
     def test_does_not_queue_syndication(self, tmp_path):
@@ -264,9 +349,16 @@ class TestPostSavedWebhook:
             resp = _signed_post(client, {"post": {"current": _post()}}, secret="wrong")
         assert resp.status_code == 401
 
-    def test_rejects_invalid_payload(self, tmp_path):
+    @pytest.mark.parametrize("payload", [
+        {"post": {"current": {"id": POST_ID}}},
+        {"post": "not an object"},
+        [],
+        {"post": {"current": {**_post(), "html": 5}}},
+        {"post": {"current": {**_post(), "updated_at": None}}},
+    ])
+    def test_rejects_invalid_payload(self, tmp_path, payload):
         with _app(tmp_path).test_client() as client:
-            resp = _signed_post(client, {"post": {"current": {"id": POST_ID}}})
+            resp = _signed_post(client, payload)
         assert resp.status_code == 400
 
     def test_rejects_malformed_post_id(self, tmp_path):
@@ -292,3 +384,13 @@ class TestPostSavedWebhook:
         store = InteractionDataStore(str(tmp_path))
         assert store.get_proof_post(POST_ID)["status"] == "deleted"
         assert len(store.get_proof_entries(POST_ID)) == 1
+
+    def test_unsigned_post_deleted_does_not_hide_history(self, tmp_path):
+        # Recorded while a secret was configured; later the app runs without
+        # one, so deletions can't be authenticated.
+        with _app(tmp_path).test_client() as client:
+            _signed_post(client, {"post": {"current": _post(status="published")}})
+        with _app(tmp_path, secret=None).test_client() as client:
+            client.post("/webhook/ghost/post-deleted",
+                        json={"post": {"current": {}, "previous": {"id": POST_ID, "title": "Draft"}}})
+        assert InteractionDataStore(str(tmp_path)).get_proof_post(POST_ID)["status"] == "published"
