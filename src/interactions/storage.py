@@ -240,7 +240,8 @@ class InteractionDataStore:
                         status TEXT NOT NULL,
                         visibility TEXT NOT NULL,
                         updated_at TEXT NOT NULL,
-                        gated INTEGER NOT NULL DEFAULT 0
+                        gated INTEGER NOT NULL DEFAULT 0,
+                        deleted_at TEXT
                     )
                     """
                 )
@@ -723,7 +724,7 @@ class InteractionDataStore:
         try:
             with self._connect() as conn:
                 row = conn.execute(
-                    "SELECT post_id, title, url, status, visibility, updated_at, gated "
+                    "SELECT post_id, title, url, status, visibility, updated_at, gated, deleted_at "
                     "FROM writing_proof_posts WHERE post_id = ?",
                     (post_id,),
                 ).fetchone()
@@ -738,20 +739,22 @@ class InteractionDataStore:
         post["gated"] = bool(post["gated"])
         return post
 
-    def mark_proof_post_deleted(self, post_id: str) -> None:
+    def mark_proof_post_deleted(self, post_id: str, deleted_at: str) -> None:
         """Mark a post deleted in Ghost so its writing history is no longer served.
 
+        ``deleted_at`` is when POSSE learned of the deletion (ISO 8601, UTC).
         Also records posts POSSE has no history for yet, so a save delivered
         after the deletion can't start one.
         """
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at)
-                VALUES (?, '', '', 'deleted', '', '')
-                ON CONFLICT(post_id) DO UPDATE SET status = 'deleted', title = '', url = ''
+                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at, deleted_at)
+                VALUES (?, '', '', 'deleted', '', '', ?)
+                ON CONFLICT(post_id) DO UPDATE SET
+                    status = 'deleted', title = '', url = '', deleted_at = excluded.deleted_at
                 """,
-                (post_id,),
+                (post_id, deleted_at),
             )
 
     def get_proof_keys(self) -> Dict[str, bytes]:

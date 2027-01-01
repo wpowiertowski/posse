@@ -110,7 +110,11 @@ For each save, POSSE compares the content with the post's latest entry:
   until the next save (and `live_match` shows the difference meanwhile).
 - **Post deleted in Ghost:** later saves are ignored and the history is no
   longer served, even if POSSE had no history for the post yet. The entries
-  are kept.
+  are kept. A save made more than a minute after POSSE learned of the
+  deletion brings the history back: Ghost reports some changes (such as
+  turning a post into a page and back) as deletions, and a genuinely
+  deleted post gets no new saves. If POSSE can't record a deletion, the
+  webhook answers 500.
 
 ### Fingerprint
 
@@ -128,7 +132,8 @@ To get the visible text, block elements (`p`, `h1`–`h6`, `li`, `blockquote`,
 `figure`, `br`, `div` and similar) separate words. Inline elements (`a`,
 `strong`, `em`…) don't, so `foo<b>bar</b>` is one word. HTML entities are
 decoded, and `script`, `style`, `template` and `noscript` contents are
-dropped. Ghost renders the same HTML for webhooks and the Content API, so the
+dropped, unless the element is never closed, in which case its contents
+count as text so the rest of the post isn't left out. Ghost renders the same HTML for webhooks and the Content API, so the
 live post can be fingerprinted with the latest salt and compared with the
 latest entry.
 

@@ -79,6 +79,13 @@ class TestFingerprint:
         html = "<p>a &amp; b</p><script>var x = 1;</script><style>p{}</style><p>c&nbsp;d</p>"
         assert html_to_text(html) == "a & b c d"
 
+    def test_unclosed_skipped_element_keeps_the_rest(self):
+        # An author's HTML card that never closes its <noscript> must not
+        # take the rest of the post out of the fingerprint.
+        html = "<p>intro</p><noscript><p>fallback</p><p>rest of the post</p>"
+        assert html_to_text(html) == "intro fallback rest of the post"
+        assert html_to_text("<p>a</p><noscript>x</noscript><p>b</p>") == "a b"
+
     def test_whitespace_only_changes_keep_digest(self):
         a = fingerprint("Title", "<p>one two</p>\n<p>three</p>", SALT)
         b = fingerprint("  Title ", "<p>one   two</p><p>three</p>", SALT)
@@ -168,12 +175,23 @@ class TestRecordSave:
 
     def test_save_after_delete_is_ignored(self, store, signer):
         record_save(store, signer, _post(status="published"))
-        store.mark_proof_post_deleted(POST_ID)
-        result = record_save(store, signer, _post("<p>new</p>", updated_at="2027-01-01T11:00:00.000Z",
-                                                  status="published"))
-        assert result == {"recorded": False, "reason": "deleted", "n": 1}
+        store.mark_proof_post_deleted(POST_ID, "2027-01-01T11:00:30.000Z")
+        # Made before the deletion, or within a minute of it: a late delivery.
+        for updated_at in ("2027-01-01T11:00:00.000Z", "2027-01-01T11:01:20.000Z"):
+            result = record_save(store, signer, _post("<p>new</p>", updated_at=updated_at, status="published"))
+            assert result == {"recorded": False, "reason": "deleted", "n": 1}
         assert store.get_proof_post(POST_ID)["status"] == "deleted"
         assert len(store.get_proof_entries(POST_ID)) == 1
+
+    def test_save_well_after_delete_revives_history(self, store, signer):
+        # Ghost reports some changes (a post turned into a page and back) as
+        # deletions; a save made after that means the post exists again.
+        record_save(store, signer, _post(status="published"))
+        store.mark_proof_post_deleted(POST_ID, "2027-01-01T11:00:00.000Z")
+        result = record_save(store, signer, _post("<p>back</p>", updated_at="2027-01-01T11:05:00.000Z",
+                                                  status="published"))
+        assert result == {"recorded": True, "reason": "changed", "n": 2}
+        assert store.get_proof_post(POST_ID)["status"] == "published"
 
     def test_key_change_keeps_history_verifiable(self, store, signer):
         other = ProofSigner(Ed25519PrivateKey.generate())
@@ -215,7 +233,7 @@ class TestRecordSave:
     def test_read_error_fails_instead_of_skipping_checks(self, store, signer, monkeypatch):
         import sqlite3
         record_save(store, signer, _post(status="published"))
-        store.mark_proof_post_deleted(POST_ID)
+        store.mark_proof_post_deleted(POST_ID, "2027-01-01T12:00:00.000Z")
         real = store._connect
         calls = []
 
@@ -242,7 +260,7 @@ class TestRecordSave:
         assert entry["replaced"] == salted_digest(entry["salt"], "T\n\nold")
 
     def test_delete_before_any_record_blocks_later_saves(self, store, signer):
-        store.mark_proof_post_deleted(POST_ID)
+        store.mark_proof_post_deleted(POST_ID, "2027-01-01T12:00:00.000Z")
         result = record_save(store, signer, _post(status="published"))
         assert result == {"recorded": False, "reason": "deleted", "n": 0}
         assert store.get_proof_entries(POST_ID) == []
@@ -509,6 +527,21 @@ class TestPostSavedWebhook:
         store = InteractionDataStore(str(tmp_path))
         assert store.get_proof_post(POST_ID)["status"] == "deleted"
         assert len(store.get_proof_entries(POST_ID)) == 1
+
+    def test_failed_deletion_record_answers_500(self, tmp_path, monkeypatch):
+        app = _app(tmp_path)
+
+        def fail(self, post_id, deleted_at):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(InteractionDataStore, "mark_proof_post_deleted", fail)
+        with app.test_client() as client:
+            body = json.dumps({"post": {"current": {}, "previous": {"id": POST_ID, "title": "Draft"}}}).encode()
+            ts = str(int(time.time() * 1000))
+            mac = hmac.new(SECRET.encode(), body + ts.encode(), hashlib.sha256).hexdigest()
+            resp = client.post("/webhook/ghost/post-deleted", data=body, content_type="application/json",
+                               headers={"X-Ghost-Signature": f"sha256={mac}, t={ts}"})
+        assert resp.status_code == 500
+        assert resp.get_json()["status"] == "error"
 
     def test_post_deleted_leaves_no_record_when_disabled(self, tmp_path):
         with _app(tmp_path, enabled=False).test_client() as client:

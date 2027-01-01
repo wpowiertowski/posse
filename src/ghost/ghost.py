@@ -95,7 +95,7 @@ from typing import Any, Dict, Optional
 from queue import Queue
 from urllib.parse import urlparse, unquote
 
-from flask import Flask, request, jsonify, current_app
+from flask import Flask, request, jsonify, current_app, after_this_request
 from flask_cors import CORS
 from jsonschema import validate, ValidationError, Draft7Validator
 
@@ -1182,12 +1182,28 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             if (post_id != "unknown" and current_app.config.get("GHOST_WEBHOOK_SECRET")
                     and current_app.config.get("WRITING_PROOF_SIGNER") is not None):
                 try:
+                    from datetime import datetime, timezone
                     from interactions.storage import InteractionDataStore
                     InteractionDataStore(
                         current_app.config.get("INTERACTIONS_STORAGE_PATH", "./data")
-                    ).mark_proof_post_deleted(post_id)
+                    ).mark_proof_post_deleted(
+                        post_id,
+                        datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    )
                 except Exception:
-                    logger.warning(f"Could not mark writing proof of deleted post {post_id}", exc_info=True)
+                    logger.error(f"Could not mark writing proof of deleted post {post_id}", exc_info=True)
+
+                    # Finish the webmention notices below, then answer 500 so
+                    # the failure is visible to Ghost instead of a success.
+                    @after_this_request
+                    def _report_proof_failure(response):
+                        if response.status_code < 300:
+                            response.status_code = 500
+                            response.set_data(json.dumps({
+                                "status": "error",
+                                "message": "Could not hide the deleted post's writing history",
+                            }))
+                        return response
 
             # Validate URL scheme if provided
             if post_url:

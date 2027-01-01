@@ -40,7 +40,7 @@ import os
 import re
 import secrets
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -74,37 +74,53 @@ _BLOCK_TAGS = frozenset({
     "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
 })
 _SKIP_TAGS = frozenset({"script", "style", "template", "noscript"})
+# A save this long after POSSE recorded a deletion means the post exists
+# again in Ghost (allows for clock differences between Ghost and POSSE).
+REVIVE_AFTER = timedelta(minutes=1)
 _WHITESPACE = re.compile(r"\s+")
 
 
 class _TextExtractor(HTMLParser):
+    """Visible text of HTML.
+
+    Text inside skipped elements is dropped once the element closes. If one
+    is never closed, its text counts after all, so the rest of the post
+    can't drop out of the fingerprint.
+    """
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._parts: List[str] = []
+        self._skipped: List[str] = []
         self._skip_depth = 0
+
+    def _out(self) -> List[str]:
+        return self._skipped if self._skip_depth else self._parts
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in _SKIP_TAGS:
             self._skip_depth += 1
         elif tag in _BLOCK_TAGS:
-            self._parts.append(" ")
+            self._out().append(" ")
 
     def handle_startendtag(self, tag: str, attrs: Any) -> None:
         if tag in _BLOCK_TAGS:
-            self._parts.append(" ")
+            self._out().append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
+            if not self._skip_depth:
+                self._skipped.clear()
         elif tag in _BLOCK_TAGS:
-            self._parts.append(" ")
+            self._out().append(" ")
 
     def handle_data(self, data: str) -> None:
-        if not self._skip_depth:
-            self._parts.append(data)
+        self._out().append(data)
 
     def text(self) -> str:
-        return _WHITESPACE.sub(" ", "".join(self._parts)).strip()
+        parts = self._parts + ([" "] + self._skipped if self._skip_depth else [])
+        return _WHITESPACE.sub(" ", "".join(parts)).strip()
 
 
 def html_to_text(html: Optional[str]) -> str:
@@ -294,7 +310,8 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
     ``{"recorded": bool, "reason": str, "n": int}``, where ``n`` is the latest
     chain position for the post after this call (0 when it has none).
 
-    - ``deleted``: the post was deleted in Ghost; nothing changes.
+    - ``deleted``: the post was deleted in Ghost, and this save isn't from
+      more than a minute after POSSE learned of it; nothing changes.
     - ``stale``: the save is older than the latest entry or the latest status
       POSSE knows of (a webhook delivered late or retried), or it has the
       latest entry's timestamp and the content that entry replaced, without
@@ -320,7 +337,12 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
         last_n = last["n"] if last else 0
         known = store.get_proof_post(post_id, raise_errors=True)
         if known and known["status"] == "deleted":
-            return {"recorded": False, "reason": "deleted", "n": last_n}
+            # A save made well after the deletion means the post exists again
+            # (Ghost reports some changes, such as turning a post into a page
+            # and back, as deletions); anything else is a late delivery.
+            deleted_at, this_save = parse_time(known.get("deleted_at")), parse_time(saved)
+            if not (deleted_at and this_save and this_save > deleted_at + REVIVE_AFTER):
+                return {"recorded": False, "reason": "deleted", "n": last_n}
         if (last and _is_older(saved, last["saved"])) or (known and _is_older(saved, known["updated_at"])):
             return {"recorded": False, "reason": "stale", "n": last_n}
         replaced_text = _replaced_text(post, previous)
