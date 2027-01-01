@@ -1,5 +1,6 @@
-"""Tests for the signed writing history (writing_proof) and its webhook."""
+"""Tests for the signed writing history (writing_proof), its webhook and API."""
 
+import base64
 import hashlib
 import hmac
 import json
@@ -8,6 +9,7 @@ import stat
 import time
 from datetime import datetime, timezone
 from queue import Queue
+from unittest.mock import MagicMock
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -15,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ghost.ghost import create_app
+from ghost.ghost_api import GhostAPIUnavailable, GhostContentAPIClient, GhostPostNotFound
 from interactions.storage import InteractionDataStore
 from writing_proof import (
     FORMAT,
@@ -606,3 +609,408 @@ class TestPostSavedWebhook:
             client.post("/webhook/ghost/post-deleted",
                         json={"post": {"current": {}, "previous": {"id": POST_ID, "title": "Draft"}}})
         assert InteractionDataStore(str(tmp_path)).get_proof_post(POST_ID)["status"] == "published"
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def _api_app(tmp_path, ghost_api_client=None, referrers=None, enabled=True, trusted_key_ids=None):
+    security = {"ghost_webhook_secret": SECRET}
+    if referrers:
+        security["allowed_referrers"] = referrers
+    proof = {"enabled": enabled}
+    if trusted_key_ids:
+        proof["trusted_key_ids"] = trusted_key_ids
+    config = {
+        "interactions": {"cache_directory": str(tmp_path)},
+        "writing_proof": proof,
+        "security": security,
+    }
+    app = create_app(Queue(), config=config, ghost_api_client=ghost_api_client)
+    app.config["TESTING"] = True
+    return app
+
+
+def _write_history(app, status="published", visibility="public"):
+    """Record three saves, the last one with the given status/visibility."""
+    store = InteractionDataStore(app.config["INTERACTIONS_STORAGE_PATH"])
+    signer = app.config["WRITING_PROOF_SIGNER"]
+    record_save(store, signer, _post("<p>one</p>", title="Post", updated_at="2027-01-01T10:00:00.000Z"))
+    record_save(store, signer, _post("<p>one two</p>", title="Post", updated_at="2027-01-01T10:01:00.000Z"))
+    record_save(store, signer, _post("<p>one two three</p>", title="Post", updated_at="2027-01-01T10:02:00.000Z",
+                                     status=status, visibility=visibility))
+    return store
+
+
+def _ghost_client(html="<p>one two three</p>", title="Post"):
+    client = MagicMock()
+    client.enabled = True
+    client.fetch_public_post.return_value = {"id": POST_ID, "title": title, "html": html}
+    return client
+
+
+class TestProofApi:
+    def test_summary_for_public_post(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            resp = client.get(f"/api/proof/{POST_ID}")
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data["versions"] == 3 and data["words"] == 3
+        assert data["verified"] is True
+        assert data["live_match"] is None  # no Content API configured
+        assert data["first_saved"] == "2027-01-01T10:00:00.000Z"
+        assert data["last_saved"] == "2027-01-01T10:02:00.000Z"
+        assert data["log_url"] == f"/api/proof/{POST_ID}/log"
+        assert data["key_ids"] == [app.config["WRITING_PROOF_SIGNER"].key_id]
+        assert resp.headers["Cache-Control"] == "private, max-age=60"
+
+    @pytest.mark.parametrize("status,visibility", [
+        ("draft", "public"), ("scheduled", "public"), ("published", "members"), ("published", "paid"),
+    ])
+    def test_non_public_posts_are_hidden(self, tmp_path, status, visibility):
+        app = _api_app(tmp_path)
+        _write_history(app, status=status, visibility=visibility)
+        with app.test_client() as client:
+            resp = client.get(f"/api/proof/{POST_ID}")
+            assert resp.status_code == 200 and resp.get_json() == {"versions": 0}
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 404
+
+    def test_unknown_and_malformed_ids(self, tmp_path):
+        app = _api_app(tmp_path)
+        with app.test_client() as client:
+            # The summary answers the same for every post without a history,
+            # so the widget's request doesn't fail and nothing is revealed.
+            for post_id in ("aaaaaaaaaaaaaaaaaaaaaaaa", "not-an-id"):
+                resp = client.get(f"/api/proof/{post_id}")
+                assert resp.status_code == 200 and resp.get_json() == {"versions": 0}
+            assert client.get("/api/proof/not-an-id/log").status_code == 404
+
+    def test_disabled(self, tmp_path):
+        with _api_app(tmp_path, enabled=False).test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+
+    def test_log_verifies_independently(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            log = client.get(f"/api/proof/{POST_ID}/log").get_json()
+        assert log["format"] == FORMAT and log["title"] == "Post"
+        keys = {}
+        for jwk in log["public_keys"]:
+            keys[jwk["kid"]] = base64.urlsafe_b64decode(jwk["x"] + "=" * (-len(jwk["x"]) % 4))
+        assert [e["n"] for e in log["entries"]] == [1, 2, 3]
+        assert verify_entries(log["entries"], keys) == []
+
+    def test_log_publishes_only_the_latest_salt(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            entries = client.get(f"/api/proof/{POST_ID}/log").get_json()["entries"]
+        assert ["salt" in e for e in entries] == [False, False, True]
+        # Nothing else stored with an entry is published.
+        from writing_proof import PUBLISHED_ENTRY_FIELDS
+        assert [set(e) - {"salt"} for e in entries] == [set(PUBLISHED_ENTRY_FIELDS)] * 3
+        assert salted_digest(entries[-1]["salt"], "Post\n\none two three") == entries[-1]["digest"]
+
+    def test_history_survives_key_change(self, tmp_path):
+        other = ProofSigner(Ed25519PrivateKey.generate())
+        app = _api_app(tmp_path, trusted_key_ids=[other.key_id])
+        store = _write_history(app)
+        record_save(store, other, _post("<p>one two three four</p>", title="Post",
+                                        updated_at="2027-01-01T10:03:00.000Z", status="published"))
+        with app.test_client() as client:
+            summary = client.get(f"/api/proof/{POST_ID}").get_json()
+            log = client.get(f"/api/proof/{POST_ID}/log").get_json()
+        assert summary["verified"] is True and summary["versions"] == 4
+        assert sorted(summary["key_ids"]) == sorted([app.config["WRITING_PROOF_SIGNER"].key_id, other.key_id])
+        assert sorted(k["kid"] for k in log["public_keys"]) == summary["key_ids"]
+
+    def test_key_only_in_the_database_is_not_trusted(self, tmp_path):
+        # Someone with database access but not the key file adds a key and
+        # re-signs the chain: POSSE must not call it verified.
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        forger = ProofSigner(Ed25519PrivateKey.generate())
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("DELETE FROM writing_proof_entries")
+        for i, text in enumerate(["<p>one</p>", "<p>one two</p>", "<p>one two three</p>"]):
+            record_save(store, forger, _post(text, title="Post", updated_at=f"2027-01-01T10:0{i + 5}:00.000Z",
+                                             status="published"))
+        assert forger.key_id in store.get_proof_keys()
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+
+    def test_unreadable_key_row_does_not_break_summary(self, tmp_path):
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("INSERT INTO writing_proof_keys (key_id, public_key) VALUES ('bad', 'zz')")
+        with app.test_client() as client:
+            resp = client.get(f"/api/proof/{POST_ID}")
+        assert resp.status_code == 200 and resp.get_json()["verified"] is True
+
+    def test_gated_post_has_no_live_match(self, tmp_path):
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        store = InteractionDataStore(app.config["INTERACTIONS_STORAGE_PATH"])
+        record_save(store, app.config["WRITING_PROOF_SIGNER"],
+                    _post('<p>one</p><!--kg-gated-block:begin nonMember:false--><p>paid</p>'
+                          '<!--kg-gated-block:end-->', title="Post", status="published"))
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
+
+    def test_unreachable_ghost_backs_off_for_every_post(self, tmp_path, monkeypatch):
+        other_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        ghost = _ghost_client()
+        ghost.fetch_public_post.side_effect = GhostAPIUnavailable("ReadTimeout")
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        store = _write_history(app)
+        record_save(store, app.config["WRITING_PROOF_SIGNER"], {**_post(status="published"), "id": other_id})
+        clock = [1_000_000.0]
+        monkeypatch.setattr("ghost.ghost.time.time", lambda: clock[0])
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
+            clock[0] += 5
+            assert client.get(f"/api/proof/{other_id}").get_json()["live_match"] is None
+            assert ghost.fetch_public_post.call_count == 1
+            clock[0] += 15
+            ghost.fetch_public_post.side_effect = None
+            ghost.fetch_public_post.return_value = {"id": POST_ID, "title": "Post", "html": "<p>one two three</p>"}
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+        assert ghost.fetch_public_post.call_count == 2
+
+    def test_post_gone_in_ghost_is_hidden_without_backing_off(self, tmp_path, monkeypatch):
+        # Deleted in Ghost, but the delete webhook never reached POSSE.
+        other_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        store = _write_history(app)
+        record_save(store, app.config["WRITING_PROOF_SIGNER"],
+                    {**_post("<p>one two three</p>", title="Post", status="published"), "id": other_id})
+        ghost.fetch_public_post.side_effect = lambda post_id, timeout: (
+            (_ for _ in ()).throw(GhostPostNotFound(post_id)) if post_id == POST_ID
+            else {"id": other_id, "title": "Post", "html": "<p>one two three</p>"})
+        clock = [1_000_000.0]
+        monkeypatch.setattr("ghost.ghost.time.time", lambda: clock[0])
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json() == {"versions": 0}
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 404
+            # The other post is still compared with Ghost.
+            assert client.get(f"/api/proof/{other_id}").get_json()["live_match"] is True
+            # The gone post is asked about again only after a minute.
+            clock[0] += 30
+            client.get(f"/api/proof/{POST_ID}")
+            assert ghost.fetch_public_post.call_count == 2
+            clock[0] += 31
+            client.get(f"/api/proof/{POST_ID}")
+        assert ghost.fetch_public_post.call_count == 3
+
+    def test_republish_clears_a_cached_gone(self, tmp_path):
+        # Ghost briefly reported the post missing (unpublished), then it is
+        # republished with the same text: the history must come back at once.
+        ghost = _ghost_client()
+        ghost.fetch_public_post.side_effect = GhostPostNotFound(POST_ID)
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json() == {"versions": 0}
+            ghost.fetch_public_post.side_effect = None
+            republished = _post("<p>one two three</p>", title="Post", updated_at="2027-01-01T10:10:00.000Z",
+                                status="published")
+            assert _signed_post(client, {"post": {"current": republished}}).get_json()["reason"] == "unchanged"
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["versions"] == 3
+
+    def test_database_read_error_is_503_not_a_false_result(self, tmp_path, monkeypatch):
+        import sqlite3
+        app = _api_app(tmp_path)
+        _write_history(app)
+
+        def fail(self, raise_errors=False):
+            raise sqlite3.OperationalError("database is locked")
+        monkeypatch.setattr(InteractionDataStore, "get_proof_keys", fail)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 503
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 503
+
+    def test_log_is_revalidated_by_shared_caches(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}/log").headers["Cache-Control"] == "public, no-cache"
+
+    def test_replaced_digest_is_never_published(self, tmp_path):
+        app = _api_app(tmp_path)
+        store = InteractionDataStore(app.config["INTERACTIONS_STORAGE_PATH"])
+        signer = app.config["WRITING_PROOF_SIGNER"]
+        record_save(store, signer, _post("<p>draft</p>", title="Post"))
+        record_save(store, signer, _post("<p>final</p>", title="Post", updated_at="2027-01-01T10:01:00.000Z",
+                                         status="published"), previous={"html": "<p>draft</p>"})
+        assert store.get_proof_entries(POST_ID)[-1]["replaced"]
+        with app.test_client() as client:
+            body = client.get(f"/api/proof/{POST_ID}/log").get_data(as_text=True)
+        assert "replaced" not in body
+        assert store.get_proof_entries(POST_ID)[-1]["replaced"] not in body
+
+    def test_repaired_key_row_is_rechecked(self, tmp_path):
+        other = ProofSigner(Ed25519PrivateKey.generate())
+        app = _api_app(tmp_path, trusted_key_ids=[other.key_id])
+        store = _write_history(app)
+        record_save(store, other, _post("<p>one two three four</p>", title="Post",
+                                        updated_at="2027-01-01T10:03:00.000Z", status="published"))
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("UPDATE writing_proof_keys SET public_key = ? WHERE key_id = ?", ("00" * 32, other.key_id))
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+            with sqlite3.connect(store.db_path) as conn:
+                conn.execute("UPDATE writing_proof_keys SET public_key = ? WHERE key_id = ?",
+                             (other.public_key_bytes.hex(), other.key_id))
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is True
+
+    def test_verification_is_cached_until_the_chain_changes(self, tmp_path, monkeypatch):
+        import writing_proof
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        calls = []
+        real = writing_proof.verify_entries
+        monkeypatch.setattr(writing_proof, "verify_entries", lambda *a: calls.append(1) or real(*a))
+        import sqlite3
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is True
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is True
+            assert len(calls) == 1
+            with sqlite3.connect(store.db_path) as conn:
+                conn.execute("UPDATE writing_proof_entries SET words = 999 WHERE post_id = ? AND n = 2", (POST_ID,))
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+        assert len(calls) == 2
+
+    def test_live_match(self, tmp_path):
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+            client.get(f"/api/proof/{POST_ID}")
+        # Second view served from cache; the lookup uses a short timeout.
+        ghost.fetch_public_post.assert_called_once_with(POST_ID, timeout=2)
+
+    def test_recorded_save_refreshes_live_match(self, tmp_path):
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+            edited = _post("<p>one two three four</p>", title="Post", updated_at="2027-01-01T10:05:00.000Z",
+                           status="published")
+            assert _signed_post(client, {"post": {"current": edited}}).get_json()["recorded"] is True
+            ghost.fetch_public_post.return_value = {"id": POST_ID, "title": "Post", "html": edited["html"]}
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+        assert ghost.fetch_public_post.call_count == 2
+
+    def test_live_mismatch(self, tmp_path):
+        app = _api_app(tmp_path, ghost_api_client=_ghost_client(html="<p>edited outside the record</p>"))
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is False
+
+    def test_live_post_unavailable(self, tmp_path):
+        ghost = _ghost_client()
+        ghost.fetch_public_post.side_effect = GhostAPIUnavailable("HTTP 500")
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
+
+    def test_tampered_history_is_not_verified(self, tmp_path):
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("UPDATE writing_proof_entries SET words = 999 WHERE post_id = ? AND n = 2", (POST_ID,))
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+
+    def test_summary_checks_referrer_but_log_does_not(self, tmp_path):
+        app = _api_app(tmp_path, referrers=["https://blog.example.com"])
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 403
+            ok = client.get(f"/api/proof/{POST_ID}", headers={"Referer": "https://blog.example.com/post/"})
+            assert ok.status_code == 200
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Ghost Content API lookup for the live post
+# ---------------------------------------------------------------------------
+
+class TestFetchPublicPost:
+    @pytest.fixture
+    def client(self):
+        return GhostContentAPIClient(api_url="https://blog.example.com", api_key="k" * 26)
+
+    def _response(self, status, body):
+        response = MagicMock()
+        response.status_code = status
+        response.ok = 200 <= status < 300
+        response.json.return_value = body
+        return response
+
+    def test_returns_post(self, client, monkeypatch):
+        import requests
+        monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(200, {"posts": [{"id": POST_ID}]}))
+        assert client.fetch_public_post(POST_ID, timeout=5) == {"id": POST_ID}
+
+    @pytest.mark.parametrize("status,body", [
+        (404, {"errors": [{"message": "Resource not found error, cannot read post.", "type": "NotFoundError"}]}),
+        (200, {"posts": []}),
+    ])
+    def test_not_found(self, client, monkeypatch, status, body):
+        import requests
+        monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(status, body))
+        with pytest.raises(GhostPostNotFound):
+            client.fetch_public_post(POST_ID)
+
+    @pytest.mark.parametrize("status,body", [
+        (404, None),                          # an HTML 404 page: wrong URL or a proxy
+        (404, {"error": "no such route"}),    # another service's JSON
+        (200, {"data": []}),                  # not the Content API
+    ])
+    def test_responses_not_from_ghost_are_unavailable(self, client, monkeypatch, status, body):
+        import requests
+        response = self._response(status, body)
+        if body is None:
+            response.json.side_effect = ValueError("not JSON")
+        monkeypatch.setattr(requests, "get", lambda *a, **k: response)
+        with pytest.raises(GhostAPIUnavailable):
+            client.fetch_public_post(POST_ID)
+
+    def test_server_error_and_timeout_are_unavailable(self, client, monkeypatch):
+        import requests
+        monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(503, {}))
+        with pytest.raises(GhostAPIUnavailable):
+            client.fetch_public_post(POST_ID)
+
+        def timeout(*a, **k):
+            raise requests.exceptions.ReadTimeout("https://blog.example.com/?key=" + "k" * 26)
+        monkeypatch.setattr(requests, "get", timeout)
+        with pytest.raises(GhostAPIUnavailable) as e:
+            client.fetch_public_post(POST_ID)
+        assert "k" * 26 not in str(e.value)
+
+    def test_passes_timeout(self, client, monkeypatch):
+        import requests
+        seen = {}
+
+        def get(url, params, timeout):
+            seen.update(url=url, timeout=timeout)
+            return self._response(200, {"posts": [{"id": POST_ID}]})
+        monkeypatch.setattr(requests, "get", get)
+        client.fetch_public_post(POST_ID, timeout=5)
+        assert seen["url"].endswith(f"/ghost/api/content/posts/{POST_ID}") and seen["timeout"] == 5

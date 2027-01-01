@@ -13,6 +13,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 logger = logging.getLogger(__name__)
 
 
+class GhostPostNotFound(Exception):
+    """Ghost reports that the post doesn't exist or isn't public."""
+
+
+class GhostAPIUnavailable(Exception):
+    """Ghost couldn't be asked: a timeout, connection error or other failure."""
+
+
 class GhostContentAPIClient:
     """
     Client for Ghost Content API to retrieve blog post information.
@@ -209,6 +217,53 @@ class GhostContentAPIClient:
         if response and "posts" in response and len(response["posts"]) > 0:
             return response["posts"][0]
         return None
+
+    def fetch_public_post(self, post_id: str, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """
+        Retrieve a post by ID, telling "not found" apart from "unreachable".
+
+        Unlike get_post_by_id, raises instead of returning None, so callers
+        can react differently to a post that is gone and a Ghost that is
+        down. Errors are logged without the request URL, which holds the key.
+
+        Raises:
+            GhostPostNotFound: Ghost answered with its NotFoundError, or with
+                an empty list of posts.
+            GhostAPIUnavailable: anything else, including a 404 that isn't
+                Ghost's (a wrong URL or a proxy).
+        """
+        if not self.enabled:
+            raise GhostAPIUnavailable("Ghost Content API client is not enabled")
+        try:
+            response = requests.get(
+                self._build_url(f"posts/{post_id}"),
+                params={"key": self.api_key},
+                timeout=timeout or self.timeout,
+            )
+        except requests.exceptions.RequestException as e:
+            raise GhostAPIUnavailable(type(e).__name__) from None
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise GhostAPIUnavailable(f"HTTP {response.status_code}, not Ghost JSON")
+        if response.status_code == 404:
+            # Only Ghost's own "not found": a 404 from a wrong URL or a proxy
+            # says nothing about the post.
+            errors = body.get("errors")
+            if (isinstance(errors, list) and errors and isinstance(errors[0], dict)
+                    and errors[0].get("type") == "NotFoundError"):
+                raise GhostPostNotFound(post_id)
+            raise GhostAPIUnavailable("HTTP 404, not from Ghost")
+        if not response.ok:
+            raise GhostAPIUnavailable(f"HTTP {response.status_code}")
+        posts = body.get("posts")
+        if not isinstance(posts, list):
+            raise GhostAPIUnavailable("no posts in the response")
+        if not posts or not isinstance(posts[0], dict):
+            raise GhostPostNotFound(post_id)
+        return posts[0]
 
     def get_post_by_slug(self, slug: str, include: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
         """

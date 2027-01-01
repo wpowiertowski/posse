@@ -804,6 +804,12 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     proof_config = config.get("writing_proof") or {}
     app.config["WRITING_PROOF_SIGNER"] = None
     app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset()
+    # post_id -> (expires_at, (state, canonical text)) of the live post, so
+    # widget views don't each call the Ghost Content API. An accepted save
+    # drops the post's entry. Like the other writing proof caches, it lives
+    # in this process: POSSE runs one worker (gunicorn_config.py), and with
+    # more each worker would keep its own, invalidated only by saves it sees.
+    live_text_cache: "OrderedDict[str, tuple[float, tuple[str, Optional[str]]]]" = OrderedDict()
     if proof_config.get("enabled", False):
         from writing_proof import load_signer
         try:
@@ -1102,6 +1108,10 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             logger.error(f"Failed to record writing proof for post {post_id}", exc_info=True)
             return jsonify({"status": "error", "message": "Internal server error"}), 500
 
+        if result["reason"] in ("changed", "unchanged"):
+            # Any accepted save can change what Ghost shows (content, or a
+            # republish), so look the live post up afresh.
+            live_text_cache.pop(post_id, None)
         if result["recorded"]:
             logger.info(f"Writing proof: post {post_id} version {result['n']} recorded")
         else:
@@ -1852,6 +1862,239 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         webmentions = store.get_webmentions_for_target(target)
 
         return jsonify({"webmentions": webmentions}), 200
+
+    # =================================================================
+    # Writing Proof Endpoints
+    # =================================================================
+
+    LIVE_TEXT_TTL_SECONDS = 300
+    # A post Ghost says is gone is asked about again after this long.
+    LIVE_GONE_TTL_SECONDS = 60
+    # After a failed lookup, no post calls the Content API for this long, so
+    # a hung Ghost blocks the worker at most once per period rather than
+    # once per post.
+    LIVE_LOOKUP_BACKOFF_SECONDS = 15
+    live_lookup_backoff_until = [0.0]
+    LIVE_TEXT_CACHE_SIZE = 256
+    # (post_id, chain fingerprint, trusted keys) -> verified. Keyed by the
+    # content of every entry and the bytes of every trusted key, so any
+    # change to either is re-checked.
+    verified_cache: "OrderedDict[tuple[str, str, tuple[tuple[str, bytes], ...]], bool]" = OrderedDict()
+    VERIFIED_CACHE_SIZE = 256
+    # The Content API is called while a widget request waits: keep it short.
+    LIVE_POST_TIMEOUT_SECONDS = 2
+
+    def _live_post_text(post_id: str) -> tuple[str, Optional[str]]:
+        """The live post via the Ghost Content API.
+
+        Returns ``("ok", canonical text)``, ``("gone", None)`` when Ghost says
+        the post doesn't exist or isn't public, or ``("unknown", None)`` when
+        Ghost isn't configured or can't be reached.
+        """
+        from ghost.ghost_api import GhostAPIUnavailable, GhostPostNotFound
+        from writing_proof import canonical_content
+
+        now = time.time()
+        cached = live_text_cache.get(post_id)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        ghost_api_client = current_app.config.get("GHOST_API_CLIENT")
+        if not ghost_api_client or not getattr(ghost_api_client, "enabled", False):
+            return ("unknown", None)
+        if now < live_lookup_backoff_until[0]:
+            return ("unknown", None)
+        try:
+            post = ghost_api_client.fetch_public_post(post_id, timeout=LIVE_POST_TIMEOUT_SECONDS)
+        except GhostPostNotFound:
+            # One missing post says nothing about Ghost's health: no back-off.
+            logger.warning(f"Writing proof: Ghost reports post {post_id} missing; not serving its history")
+            result = ("gone", None)
+            ttl = LIVE_GONE_TTL_SECONDS
+        except GhostAPIUnavailable as e:
+            logger.warning(f"Writing proof: could not fetch live post {post_id}: {e}")
+            live_lookup_backoff_until[0] = now + LIVE_LOOKUP_BACKOFF_SECONDS
+            return ("unknown", None)
+        except Exception:
+            logger.warning(f"Writing proof: unexpected error fetching live post {post_id}", exc_info=True)
+            live_lookup_backoff_until[0] = now + LIVE_LOOKUP_BACKOFF_SECONDS
+            return ("unknown", None)
+        else:
+            result = ("ok", canonical_content(post.get("title"), post.get("html"))["text"])
+            ttl = LIVE_TEXT_TTL_SECONDS
+
+        live_text_cache[post_id] = (now + ttl, result)
+        live_text_cache.move_to_end(post_id)
+        while len(live_text_cache) > LIVE_TEXT_CACHE_SIZE:
+            live_text_cache.popitem(last=False)
+        return result
+
+    def _trusted_keys(keys: Dict[str, bytes]) -> Dict[str, bytes]:
+        """The current signing key plus the configured retired keys.
+
+        The key table lives in the same database as the entries, so it only
+        supplies the bytes of keys trusted by configuration.
+        """
+        signer = current_app.config["WRITING_PROOF_SIGNER"]
+        trusted_ids = current_app.config.get("WRITING_PROOF_TRUSTED_KEY_IDS", frozenset())
+        trusted = {k: v for k, v in keys.items() if k in trusted_ids}
+        trusted[signer.key_id] = signer.public_key_bytes
+        return trusted
+
+    def _chain_verified(post_id: str, entries, keys: Dict[str, bytes]) -> bool:
+        from writing_proof import chain_fingerprint, verify_entries
+
+        trusted = _trusted_keys(keys)
+        cache_key = (post_id, chain_fingerprint(entries), tuple(sorted(trusted.items())))
+        if cache_key in verified_cache:
+            verified_cache.move_to_end(cache_key)
+            return verified_cache[cache_key]
+        verified = not verify_entries(entries, trusted)
+        verified_cache[cache_key] = verified
+        while len(verified_cache) > VERIFIED_CACHE_SIZE:
+            verified_cache.popitem(last=False)
+        return verified
+
+    def _public_proof(post_id: str):
+        """Return (post record, entries, keys) for a published, public post, else None.
+
+        Histories of drafts, scheduled, members-only and unpublished posts are
+        never served. Raises sqlite3.Error when the database can't be read,
+        so a read error can't pass for a missing history or missing keys.
+        """
+        from interactions.storage import InteractionDataStore
+
+        if not validate_ghost_post_id(post_id):
+            return None
+        store = InteractionDataStore(current_app.config.get("INTERACTIONS_STORAGE_PATH", "./data"))
+        post = store.get_proof_post(post_id, raise_errors=True)
+        if not post or post["status"] != "published" or post["visibility"] != "public":
+            return None
+        entries = store.get_proof_entries(post_id, raise_errors=True)
+        return (post, entries, store.get_proof_keys(raise_errors=True)) if entries else None
+
+    def _load_public_proof(post_id: str):
+        """_public_proof, with a read error turned into a 503 response."""
+        import sqlite3
+
+        try:
+            return _public_proof(post_id), None
+        except sqlite3.Error:
+            logger.error(f"Writing proof: could not read the history of post {post_id}", exc_info=True)
+            return None, (jsonify({"error": "Temporarily unavailable"}), 503)
+
+    def _proof_rate_limited() -> bool:
+        if not current_app.config.get("RATE_LIMIT_ENABLED", True):
+            return False
+        client_ip = get_client_ip_from_request()
+        rate_limit = current_app.config.get("RATE_LIMIT_REQUESTS", REQUEST_RATE_LIMIT)
+        rate_window = current_app.config.get("RATE_LIMIT_WINDOW", REQUEST_RATE_WINDOW_SECONDS)
+        if check_request_rate_limit(client_ip, limit=rate_limit, window=rate_window):
+            return True
+        record_request(client_ip)
+        return False
+
+    def _no_history():
+        response = jsonify({"versions": 0})
+        response.headers["Cache-Control"] = "private, max-age=60"
+        return response, 200
+
+    @app.route("/api/proof/<post_id>", methods=["GET"])
+    def get_writing_proof_summary(post_id: str):
+        """Summary of a post's signed writing history, for the Ghost widget.
+
+        ``{"versions": 0}`` unless the post is published and public, in
+        POSSE's record and, when the Content API is configured, in Ghost: the
+        same answer for every post without a history to show, so it reveals
+        nothing, and the widget's request for one doesn't fail. 404 when
+        writing proof is disabled. ``verified`` checks the whole chain against the trusted keys
+        (the current one and ``writing_proof.trusted_key_ids``); ``live_match``
+        compares the latest fingerprint with the live post under the latest
+        salt (null when the Ghost Content API isn't configured, the post
+        couldn't be read, or the latest save holds content shown only to some
+        visitors, which the Content API leaves out).
+        """
+        from writing_proof import summarize
+
+        signer = current_app.config.get("WRITING_PROOF_SIGNER")
+        if signer is None:
+            return jsonify({"error": "Writing proof is not enabled"}), 404
+        if _proof_rate_limited():
+            return jsonify({"error": "Too many requests"}), 429
+
+        allowed_referrers = current_app.config.get("ALLOWED_REFERRERS", [])
+        if allowed_referrers and not validate_referrer(request.headers.get("Referer"), allowed_referrers):
+            return jsonify({"error": "Forbidden"}), 403
+
+        proof, error = _load_public_proof(post_id)
+        if error is not None:
+            return error
+        if proof is None:
+            return _no_history()
+        post, entries, keys = proof
+
+        live_state, live_text = _live_post_text(post_id)
+        if live_state == "gone":
+            # Deleted or unpublished in Ghost without POSSE hearing of it.
+            return _no_history()
+        if post["gated"]:
+            live_text = None
+        summary = summarize(entries, _chain_verified(post_id, entries, keys), live_text)
+        summary.update({
+            "post_id": post_id,
+            "key_ids": sorted({e["key_id"] for e in entries}),
+            "log_url": f"/api/proof/{post_id}/log",
+        })
+        response = jsonify(summary)
+        # Private: shared caches must not hand a referrer-checked response
+        # to other sites.
+        response.headers["Cache-Control"] = "private, max-age=60"
+        return response, 200
+
+    @app.route("/api/proof/<post_id>/log", methods=["GET"])
+    def get_writing_proof_log(post_id: str):
+        """The full signed writing history of a post, with its public keys.
+
+        Deliberately not referrer-restricted: it's public, signed data meant
+        to be downloaded and checked independently (docs/WRITING_PROOF.md).
+        Only the latest entry carries its salt, so earlier, unpublished
+        versions can't be confirmed by guessing their text. Shared caches
+        must revalidate, so a post deleted in Ghost stops being served at
+        once.
+        """
+        from writing_proof import PUBLISHED_ENTRY_FIELDS, public_jwk
+
+        signer = current_app.config.get("WRITING_PROOF_SIGNER")
+        if signer is None:
+            return jsonify({"error": "Writing proof is not enabled"}), 404
+        if _proof_rate_limited():
+            return jsonify({"error": "Too many requests"}), 429
+
+        proof, error = _load_public_proof(post_id)
+        if error is not None:
+            return error
+        if proof is None:
+            return jsonify({"error": "Not found"}), 404
+        post, entries, keys = proof
+        if _live_post_text(post_id)[0] == "gone":
+            return jsonify({"error": "Not found"}), 404
+
+        # Whitelist: everything else stored with an entry (salts, the
+        # digest of the content it replaced) would let readers confirm
+        # guesses at unpublished drafts.
+        published = [{k: e[k] for k in PUBLISHED_ENTRY_FIELDS} for e in entries]
+        published[-1]["salt"] = entries[-1]["salt"]
+        used = sorted({e["key_id"] for e in entries})
+        response = jsonify({
+            "format": entries[0]["format"],
+            "post_id": post_id,
+            "title": post["title"],
+            "url": post["url"],
+            "public_keys": [public_jwk(keys[k]) for k in used if k in keys],
+            "entries": published,
+        })
+        response.headers["Cache-Control"] = "public, no-cache"
+        return response, 200
 
     # =================================================================
     # Webmention Reply Endpoints

@@ -90,6 +90,93 @@ Read this before relying on a history.
 History starts when the webhooks are added. Posts written before then have no
 entries until their next save.
 
+## Public API
+
+A history is shown only for a post that is **published and public**. Histories
+of drafts, scheduled, members-only and unpublished posts are never served.
+When the Ghost Content API is configured, Ghost must agree: a post Ghost itself
+reports missing (its `NotFoundError`, not any 404; checked at most once a
+minute per post or after the next accepted save, with a warning in POSSE's
+log) has no history to show either. This covers a deletion whose webhook
+never reached POSSE.
+
+For a post with nothing to show, the log answers 404 and the summary answers
+`{"versions": 0}`, the same for every such post, so the widget's request
+doesn't fail and nothing is revealed. With writing proof disabled, both
+answer 404. Both answer 503 when POSSE can't read its database, and both are
+rate limited like the other public APIs.
+
+### `GET /api/proof/<post_id>`
+
+A summary for the Ghost widget. Like `/api/interactions`, it is restricted to
+`security.allowed_referrers` when that is set.
+
+```json
+{
+  "post_id": "695c4286fc6853000152b1fc",
+  "format": "posse-proof-v1",
+  "versions": 204,
+  "words": 663,
+  "first_saved": "2027-01-01T09:02:11.000Z",
+  "last_saved": "2027-01-01T11:58:40.000Z",
+  "first_recorded": "2027-01-01T09:02:11.208Z",
+  "last_recorded": "2027-01-01T11:58:40.391Z",
+  "verified": true,
+  "live_match": true,
+  "key_ids": ["3f2a9c0b1d4e5f60a1b2c3d4e5f60718"],
+  "log_url": "/api/proof/695c4286fc6853000152b1fc/log"
+}
+```
+
+- `verified`: the whole chain checks out against the keys POSSE trusts: its
+  current key and the ids in `writing_proof.trusted_key_ids`, never a key
+  found only in the database (see
+  [what that guarantees](#what-the-signatures-do-and-dont-guarantee)). The
+  result is cached until any entry changes.
+- `live_match`: the live post, fetched through the Ghost Content API
+  (`ghost.content_api`, with a 2-second timeout) and fingerprinted with the
+  latest entry's salt, matches the latest entry. The live content is cached
+  for 5 minutes, or until POSSE accepts another save of the post. If Ghost can't be reached
+  (a timeout, connection error or server error), POSSE doesn't call the
+  Content API for any post for 15 seconds; a post Ghost reports missing
+  doesn't trigger this. It is `null` when the Content API isn't configured, the
+  post couldn't be read, or the latest save contains cards shown only to
+  some visitors (Ghost's `kg-gated-block` markers), which the anonymous
+  Content API leaves out. `false` means the live post differs from the last
+  recorded save, for example because it was edited while the webhooks were
+  off.
+- `key_ids`: the keys that signed this history.
+
+The response is `Cache-Control: private`, so shared caches don't serve it
+past the referrer check.
+
+### `GET /api/proof/<post_id>/log`
+
+The full signed history, with the public key of every key that signed it as
+a JWK:
+
+```json
+{
+  "format": "posse-proof-v1",
+  "post_id": "695c4286fc6853000152b1fc",
+  "title": "…",
+  "url": "https://yourblog.com/…/",
+  "public_keys": [{"kty": "OKP", "crv": "Ed25519", "x": "<base64url>", "kid": "3f2a9c0b1d4e5f60a1b2c3d4e5f60718"}],
+  "entries": [ { "format": "posse-proof-v1", "n": 1, … }, …, { …, "salt": "<64 hex>" } ]
+}
+```
+
+Entries hold only the fields shown under [Entry](#entry). Only the latest
+entry also carries its `salt`, which lets anyone holding the
+published post check that entry's `digest`. Earlier entries' salts are never
+published.
+
+This endpoint is deliberately not referrer-restricted, so anyone can download
+it and check it with the steps below. It is sent with
+`Cache-Control: public, no-cache`, so shared caches must check back with
+POSSE before reusing it and stop serving it as soon as the post is deleted
+or unpublished.
+
 ## What is recorded
 
 For each save, POSSE compares the content with the post's latest entry:
