@@ -90,6 +90,72 @@ Read this before relying on a history.
 History starts when the webhooks are added. Posts written before then have no
 entries until their next save.
 
+## Public API
+
+Both endpoints return 404 unless writing proof is enabled and the post is
+**published and public**. Histories of drafts, scheduled, members-only and
+unpublished posts are never served. Both are rate limited like the other
+public APIs.
+
+### `GET /api/proof/<post_id>`
+
+A summary for the Ghost widget. Like `/api/interactions`, it is restricted to
+`security.allowed_referrers` when that is set.
+
+```json
+{
+  "post_id": "695c4286fc6853000152b1fc",
+  "format": "posse-proof-v1",
+  "versions": 204,
+  "words": 663,
+  "first_saved": "2027-01-01T09:02:11.000Z",
+  "last_saved": "2027-01-01T11:58:40.000Z",
+  "first_recorded": "2027-01-01T09:02:11.208Z",
+  "last_recorded": "2027-01-01T11:58:40.391Z",
+  "verified": true,
+  "live_match": true,
+  "key_ids": ["3f2a9c0b1d4e5f60"],
+  "log_url": "/api/proof/695c4286fc6853000152b1fc/log"
+}
+```
+
+- `verified`: the whole chain checks out against the keys POSSE holds
+  (see [what that guarantees](#what-the-signatures-do-and-dont-guarantee)).
+- `live_match`: the live post, fetched through the Ghost Content API
+  (`ghost.content_api`, with a 5-second timeout) and fingerprinted with the
+  latest entry's salt, matches the latest entry. The live content is cached
+  for 5 minutes, or until the next recorded save. It is `null` when the
+  Content API isn't configured or the post couldn't be read. `false` means
+  the live post differs from the last recorded save, for example because it
+  was edited while the webhooks were off.
+- `key_ids`: the keys that signed this history.
+
+The response is `Cache-Control: private`, so shared caches don't serve it
+past the referrer check.
+
+### `GET /api/proof/<post_id>/log`
+
+The full signed history, with the public key of every key that signed it as
+a JWK:
+
+```json
+{
+  "format": "posse-proof-v1",
+  "post_id": "695c4286fc6853000152b1fc",
+  "title": "…",
+  "url": "https://yourblog.com/…/",
+  "public_keys": [{"kty": "OKP", "crv": "Ed25519", "x": "<base64url>", "kid": "3f2a9c0b1d4e5f60"}],
+  "entries": [ { "format": "posse-proof-v1", "n": 1, … }, …, { …, "salt": "<64 hex>" } ]
+}
+```
+
+Only the latest entry carries its `salt`, which lets anyone holding the
+published post check that entry's `digest`. Earlier entries' salts are never
+published.
+
+This endpoint is deliberately not referrer-restricted, so anyone can download
+it and check it with the steps below.
+
 ## What is recorded
 
 For each save, POSSE compares the content with the post's latest entry:

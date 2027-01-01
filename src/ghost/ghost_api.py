@@ -109,13 +109,15 @@ class GhostContentAPIClient:
         """Build full API URL for an endpoint."""
         return f"{self.api_url}/ghost/api/content/{endpoint}"
 
-    def _make_request(self, endpoint: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    def _make_request(self, endpoint: str, params: Optional[Dict[str, Any]] = None,
+                      timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """
         Make a request to the Ghost Content API.
 
         Args:
             endpoint: API endpoint (e.g., "posts")
             params: Optional query parameters
+            timeout: Request timeout in seconds (default: the client's timeout)
 
         Returns:
             JSON response dictionary or None if request failed
@@ -129,7 +131,7 @@ class GhostContentAPIClient:
         request_params["key"] = self.api_key
 
         try:
-            response = requests.get(url, params=request_params, timeout=self.timeout)
+            response = requests.get(url, params=request_params, timeout=timeout or self.timeout)
             response.raise_for_status()
             return response.json()
         except requests.exceptions.Timeout:
@@ -190,13 +192,15 @@ class GhostContentAPIClient:
             return response["posts"]
         return []
 
-    def get_post_by_id(self, post_id: str, include: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    def get_post_by_id(self, post_id: str, include: Optional[List[str]] = None,
+                       timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """
         Retrieve a specific post by ID.
 
         Args:
             post_id: Ghost post ID
             include: List of relations to include
+            timeout: Request timeout in seconds (default: the client's timeout)
 
         Returns:
             Post dictionary or None if not found
@@ -205,7 +209,7 @@ class GhostContentAPIClient:
         if include:
             params["include"] = ",".join(include)
 
-        response = self._make_request(f"posts/{post_id}", params)
+        response = self._make_request(f"posts/{post_id}", params, timeout=timeout)
         if response and "posts" in response and len(response["posts"]) > 0:
             return response["posts"][0]
         return None

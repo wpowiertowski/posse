@@ -14,6 +14,7 @@ from writing_proof.proof import (
     public_jwk,
     record_save,
     salted_digest,
+    summarize,
     verify_entries,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "public_jwk",
     "record_save",
     "salted_digest",
+    "summarize",
     "verify_entries",
 ]

@@ -1,5 +1,6 @@
-"""Tests for the signed writing history (writing_proof) and its webhook."""
+"""Tests for the signed writing history (writing_proof), its webhook and API."""
 
+import base64
 import hashlib
 import hmac
 import json
@@ -8,6 +9,7 @@ import stat
 import time
 from datetime import datetime, timezone
 from queue import Queue
+from unittest.mock import MagicMock
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -606,3 +608,166 @@ class TestPostSavedWebhook:
             client.post("/webhook/ghost/post-deleted",
                         json={"post": {"current": {}, "previous": {"id": POST_ID, "title": "Draft"}}})
         assert InteractionDataStore(str(tmp_path)).get_proof_post(POST_ID)["status"] == "published"
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def _api_app(tmp_path, ghost_api_client=None, referrers=None, enabled=True):
+    security = {"ghost_webhook_secret": SECRET}
+    if referrers:
+        security["allowed_referrers"] = referrers
+    config = {
+        "interactions": {"cache_directory": str(tmp_path)},
+        "writing_proof": {"enabled": enabled},
+        "security": security,
+    }
+    app = create_app(Queue(), config=config, ghost_api_client=ghost_api_client)
+    app.config["TESTING"] = True
+    return app
+
+
+def _write_history(app, status="published", visibility="public"):
+    """Record three saves, the last one with the given status/visibility."""
+    store = InteractionDataStore(app.config["INTERACTIONS_STORAGE_PATH"])
+    signer = app.config["WRITING_PROOF_SIGNER"]
+    record_save(store, signer, _post("<p>one</p>", title="Post", updated_at="2027-01-01T10:00:00.000Z"))
+    record_save(store, signer, _post("<p>one two</p>", title="Post", updated_at="2027-01-01T10:01:00.000Z"))
+    record_save(store, signer, _post("<p>one two three</p>", title="Post", updated_at="2027-01-01T10:02:00.000Z",
+                                     status=status, visibility=visibility))
+    return store
+
+
+def _ghost_client(html="<p>one two three</p>", title="Post"):
+    client = MagicMock()
+    client.enabled = True
+    client.get_post_by_id.return_value = {"id": POST_ID, "title": title, "html": html}
+    return client
+
+
+class TestProofApi:
+    def test_summary_for_public_post(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            resp = client.get(f"/api/proof/{POST_ID}")
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data["versions"] == 3 and data["words"] == 3
+        assert data["verified"] is True
+        assert data["live_match"] is None  # no Content API configured
+        assert data["first_saved"] == "2027-01-01T10:00:00.000Z"
+        assert data["last_saved"] == "2027-01-01T10:02:00.000Z"
+        assert data["log_url"] == f"/api/proof/{POST_ID}/log"
+        assert data["key_ids"] == [app.config["WRITING_PROOF_SIGNER"].key_id]
+        assert resp.headers["Cache-Control"] == "private, max-age=60"
+
+    @pytest.mark.parametrize("status,visibility", [
+        ("draft", "public"), ("scheduled", "public"), ("published", "members"), ("published", "paid"),
+    ])
+    def test_non_public_posts_are_hidden(self, tmp_path, status, visibility):
+        app = _api_app(tmp_path)
+        _write_history(app, status=status, visibility=visibility)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 404
+
+    def test_unknown_and_malformed_ids(self, tmp_path):
+        app = _api_app(tmp_path)
+        with app.test_client() as client:
+            assert client.get("/api/proof/aaaaaaaaaaaaaaaaaaaaaaaa").status_code == 404
+            assert client.get("/api/proof/not-an-id/log").status_code == 404
+
+    def test_disabled(self, tmp_path):
+        with _api_app(tmp_path, enabled=False).test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+
+    def test_log_verifies_independently(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            log = client.get(f"/api/proof/{POST_ID}/log").get_json()
+        assert log["format"] == FORMAT and log["title"] == "Post"
+        keys = {}
+        for jwk in log["public_keys"]:
+            keys[jwk["kid"]] = base64.urlsafe_b64decode(jwk["x"] + "=" * (-len(jwk["x"]) % 4))
+        assert [e["n"] for e in log["entries"]] == [1, 2, 3]
+        assert verify_entries(log["entries"], keys) == []
+
+    def test_log_publishes_only_the_latest_salt(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            entries = client.get(f"/api/proof/{POST_ID}/log").get_json()["entries"]
+        assert ["salt" in e for e in entries] == [False, False, True]
+        assert salted_digest(entries[-1]["salt"], "Post\n\none two three") == entries[-1]["digest"]
+
+    def test_history_survives_key_change(self, tmp_path):
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        other = ProofSigner(Ed25519PrivateKey.generate())
+        record_save(store, other, _post("<p>one two three four</p>", title="Post",
+                                        updated_at="2027-01-01T10:03:00.000Z", status="published"))
+        with app.test_client() as client:
+            summary = client.get(f"/api/proof/{POST_ID}").get_json()
+            log = client.get(f"/api/proof/{POST_ID}/log").get_json()
+        assert summary["verified"] is True and summary["versions"] == 4
+        assert sorted(summary["key_ids"]) == sorted([app.config["WRITING_PROOF_SIGNER"].key_id, other.key_id])
+        assert sorted(k["kid"] for k in log["public_keys"]) == summary["key_ids"]
+
+    def test_live_match(self, tmp_path):
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+            client.get(f"/api/proof/{POST_ID}")
+        # Second view served from cache; the lookup uses a short timeout.
+        ghost.get_post_by_id.assert_called_once_with(POST_ID, timeout=5)
+
+    def test_recorded_save_refreshes_live_match(self, tmp_path):
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+            edited = _post("<p>one two three four</p>", title="Post", updated_at="2027-01-01T10:05:00.000Z",
+                           status="published")
+            assert _signed_post(client, {"post": {"current": edited}}).get_json()["recorded"] is True
+            ghost.get_post_by_id.return_value = {"id": POST_ID, "title": "Post", "html": edited["html"]}
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
+        assert ghost.get_post_by_id.call_count == 2
+
+    def test_live_mismatch(self, tmp_path):
+        app = _api_app(tmp_path, ghost_api_client=_ghost_client(html="<p>edited outside the record</p>"))
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is False
+
+    def test_live_post_unavailable(self, tmp_path):
+        ghost = _ghost_client()
+        ghost.get_post_by_id.return_value = None
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
+
+    def test_tampered_history_is_not_verified(self, tmp_path):
+        app = _api_app(tmp_path)
+        store = _write_history(app)
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("UPDATE writing_proof_entries SET words = 999 WHERE post_id = ? AND n = 2", (POST_ID,))
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+
+    def test_summary_checks_referrer_but_log_does_not(self, tmp_path):
+        app = _api_app(tmp_path, referrers=["https://blog.example.com"])
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 403
+            ok = client.get(f"/api/proof/{POST_ID}", headers={"Referer": "https://blog.example.com/post/"})
+            assert ok.status_code == 200
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 200

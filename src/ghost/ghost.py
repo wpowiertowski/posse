@@ -804,6 +804,10 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     proof_config = config.get("writing_proof") or {}
     app.config["WRITING_PROOF_SIGNER"] = None
     app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset()
+    # post_id -> (expires_at, canonical text or None) of the live post, so
+    # widget views don't each call the Ghost Content API. A recorded save
+    # drops the post's entry.
+    live_text_cache: "OrderedDict[str, tuple[float, Optional[str]]]" = OrderedDict()
     if proof_config.get("enabled", False):
         from writing_proof import load_signer
         try:
@@ -1103,6 +1107,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             return jsonify({"status": "error", "message": "Internal server error"}), 500
 
         if result["recorded"]:
+            live_text_cache.pop(post_id, None)
             logger.info(f"Writing proof: post {post_id} version {result['n']} recorded")
         else:
             logger.debug(f"Writing proof: post {post_id} save not recorded ({result['reason']})")
@@ -1852,6 +1857,144 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         webmentions = store.get_webmentions_for_target(target)
 
         return jsonify({"webmentions": webmentions}), 200
+
+    # =================================================================
+    # Writing Proof Endpoints
+    # =================================================================
+
+    LIVE_TEXT_TTL_SECONDS = 300
+    LIVE_TEXT_CACHE_SIZE = 256
+    # The Content API is called while a widget request waits: keep it short.
+    LIVE_POST_TIMEOUT_SECONDS = 5
+
+    def _live_post_text(post_id: str) -> Optional[str]:
+        """Canonical content of the live post via the Ghost Content API, or None if unavailable."""
+        from writing_proof import canonical_content
+
+        now = time.time()
+        cached = live_text_cache.get(post_id)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        text = None
+        ghost_api_client = current_app.config.get("GHOST_API_CLIENT")
+        if ghost_api_client and getattr(ghost_api_client, "enabled", False):
+            try:
+                post = ghost_api_client.get_post_by_id(post_id, timeout=LIVE_POST_TIMEOUT_SECONDS)
+            except Exception:
+                logger.warning(f"Writing proof: could not fetch live post {post_id}", exc_info=True)
+                post = None
+            if post:
+                text = canonical_content(post.get("title"), post.get("html"))["text"]
+
+        live_text_cache[post_id] = (now + LIVE_TEXT_TTL_SECONDS, text)
+        live_text_cache.move_to_end(post_id)
+        while len(live_text_cache) > LIVE_TEXT_CACHE_SIZE:
+            live_text_cache.popitem(last=False)
+        return text
+
+    def _public_proof(post_id: str):
+        """Return (post record, entries, keys) for a published, public post, else None.
+
+        Histories of drafts, scheduled, members-only and unpublished posts are
+        never served.
+        """
+        from interactions.storage import InteractionDataStore
+
+        if not validate_ghost_post_id(post_id):
+            return None
+        store = InteractionDataStore(current_app.config.get("INTERACTIONS_STORAGE_PATH", "./data"))
+        post = store.get_proof_post(post_id)
+        if not post or post["status"] != "published" or post["visibility"] != "public":
+            return None
+        entries = store.get_proof_entries(post_id)
+        return (post, entries, store.get_proof_keys()) if entries else None
+
+    def _proof_rate_limited() -> bool:
+        if not current_app.config.get("RATE_LIMIT_ENABLED", True):
+            return False
+        client_ip = get_client_ip_from_request()
+        rate_limit = current_app.config.get("RATE_LIMIT_REQUESTS", REQUEST_RATE_LIMIT)
+        rate_window = current_app.config.get("RATE_LIMIT_WINDOW", REQUEST_RATE_WINDOW_SECONDS)
+        if check_request_rate_limit(client_ip, limit=rate_limit, window=rate_window):
+            return True
+        record_request(client_ip)
+        return False
+
+    @app.route("/api/proof/<post_id>", methods=["GET"])
+    def get_writing_proof_summary(post_id: str):
+        """Summary of a post's signed writing history, for the Ghost widget.
+
+        404 unless writing proof is enabled and the post is published and
+        public. ``verified`` re-checks the whole chain; ``live_match`` compares
+        the latest fingerprint with the live post under the latest salt (null
+        when the Ghost Content API isn't configured or the post couldn't be
+        read).
+        """
+        from writing_proof import summarize
+
+        signer = current_app.config.get("WRITING_PROOF_SIGNER")
+        if signer is None:
+            return jsonify({"error": "Writing proof is not enabled"}), 404
+        if _proof_rate_limited():
+            return jsonify({"error": "Too many requests"}), 429
+
+        allowed_referrers = current_app.config.get("ALLOWED_REFERRERS", [])
+        if allowed_referrers and not validate_referrer(request.headers.get("Referer"), allowed_referrers):
+            return jsonify({"error": "Forbidden"}), 403
+
+        proof = _public_proof(post_id)
+        if proof is None:
+            return jsonify({"error": "Not found"}), 404
+        post, entries, keys = proof
+
+        summary = summarize(entries, keys, _live_post_text(post_id))
+        summary.update({
+            "post_id": post_id,
+            "key_ids": sorted({e["key_id"] for e in entries}),
+            "log_url": f"/api/proof/{post_id}/log",
+        })
+        response = jsonify(summary)
+        # Private: shared caches must not hand a referrer-checked response
+        # to other sites.
+        response.headers["Cache-Control"] = "private, max-age=60"
+        return response, 200
+
+    @app.route("/api/proof/<post_id>/log", methods=["GET"])
+    def get_writing_proof_log(post_id: str):
+        """The full signed writing history of a post, with its public keys.
+
+        Deliberately not referrer-restricted: it's public, signed data meant
+        to be downloaded and checked independently (docs/WRITING_PROOF.md).
+        Only the latest entry carries its salt, so earlier, unpublished
+        versions can't be confirmed by guessing their text.
+        """
+        from writing_proof import public_jwk
+
+        signer = current_app.config.get("WRITING_PROOF_SIGNER")
+        if signer is None:
+            return jsonify({"error": "Writing proof is not enabled"}), 404
+        if _proof_rate_limited():
+            return jsonify({"error": "Too many requests"}), 429
+
+        proof = _public_proof(post_id)
+        if proof is None:
+            return jsonify({"error": "Not found"}), 404
+        post, entries, keys = proof
+
+        published = [{k: v for k, v in e.items() if k != "salt"} for e in entries]
+        published[-1]["salt"] = entries[-1]["salt"]
+        used = sorted({e["key_id"] for e in entries})
+        response = jsonify({
+            "format": entries[0]["format"],
+            "post_id": post_id,
+            "title": post["title"],
+            "url": post["url"],
+            "public_keys": [public_jwk(keys[k]) for k in used if k in keys],
+            "entries": published,
+        })
+        response.headers["Cache-Control"] = "public, max-age=60"
+        return response, 200
 
     # =================================================================
     # Webmention Reply Endpoints

@@ -451,3 +451,26 @@ def verify_entries(entries: List[Mapping[str, Any]], public_keys: Mapping[str, b
         except (InvalidSignature, ValueError):
             problems.append(f"entry {index}: signature does not verify")
     return problems
+
+
+def summarize(entries: List[Mapping[str, Any]], public_keys: Mapping[str, bytes],
+              live_text: Optional[str]) -> Dict[str, Any]:
+    """Summarize a non-empty chain for display.
+
+    ``verified`` is True when the whole chain checks out against the keys.
+    ``live_match`` compares the latest fingerprint with ``live_text`` (the
+    live post's canonical content, see canonical_content) under the latest
+    entry's salt, or is None when the live post couldn't be read.
+    """
+    first, last = entries[0], entries[-1]
+    return {
+        "format": FORMAT,
+        "versions": len(entries),
+        "words": last["words"],
+        "first_saved": first["saved"],
+        "last_saved": last["saved"],
+        "first_recorded": first["recorded"],
+        "last_recorded": last["recorded"],
+        "verified": not verify_entries(entries, public_keys),
+        "live_match": None if live_text is None else salted_digest(last["salt"], live_text) == last["digest"],
+    }
