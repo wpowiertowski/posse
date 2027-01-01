@@ -192,14 +192,17 @@ for the post. POSSE's URL is derived from `posse_api_url` by dropping
   reader's browser with Web Crypto: that the log is for this post and
   matches the summary (number of versions, latest word count), that every
   key's id matches the key, and every link, hash and Ed25519 signature. If
-  any check fails, the badge changes to **✗ Not verified**. Browsers without
+  any check fails, the badge changes to **✗ Not verified**. If the log and
+  the summary disagree, because the author saved after the page loaded, the
+  widget fetches both again, bypassing the browser cache, before judging. Browsers without
   Ed25519 support fall back to POSSE's own check, and the box says so. Below
   that, a table lists each version (newest first) with its save time, word
   count and the change from the previous version, plus a link to download
   the record.
 
 The browser check confirms that the log is intact and signed by the keys it
-names. Those keys come from POSSE, so on its own it can't show that POSSE
+names. The badge also stays **✗ Not verified** when POSSE's own check fails,
+for example because a key isn't in `trusted_key_ids`, and the box says so. Those keys come from POSSE, so on its own it can't show that POSSE
 is honest (see [above](#what-the-signatures-do-and-dont-guarantee)).
 
 ### Pinning the signing key

@@ -30,6 +30,7 @@
         <div id="writing-proof-widget" data-post-id="{{id}}" data-api-url="{{@custom.posse_api_url}}" data-key-pin="{{@custom.posse_proof_key_id}}"></div>
     </div>
     <style>
+        .writing-proof-box[hidden] { display: none !important; }
         .writing-proof-summary { display: flex; flex-wrap: wrap; align-items: center; gap: .5em .75em; }
         .writing-proof-badge { display: inline-flex; align-items: center; gap: .3em; padding: .1em .6em; border: 1px solid currentColor; border-radius: 999px; font-size: .85em; font-weight: 600; }
         .writing-proof-badge.is-verified { color: #2e7d32; }
@@ -1185,7 +1186,7 @@
                 const keys = {};
                 for (const jwk of log.public_keys) {
                     const raw = base64UrlToBytes(jwk.x);
-                    const id = bytesToHex(await crypto.subtle.digest('SHA-256', raw)).slice(0, 16);
+                    const id = bytesToHex(await crypto.subtle.digest('SHA-256', raw)).slice(0, 32);
                     if (raw.length !== 32 || id !== jwk.kid) return false;
                     try {
                         keys[id] = await crypto.subtle.importKey('raw', raw, { name: 'Ed25519' }, false, ['verify']);
@@ -1214,9 +1215,9 @@
             }
         }
 
-        async function fetchJson(path) {
+        async function fetchJson(path, options) {
             try {
-                const response = await fetch(`${proofBase}${path}`);
+                const response = await fetch(`${proofBase}${path}`, options);
                 if (!response.ok) return null;
                 return await response.json();
             } catch (error) {
@@ -1237,10 +1238,13 @@
 
         function renderDetails(body, summary, log, browserCheck) {
             const facts = el('ul');
-            if (browserCheck === true) {
+            if (browserCheck === true && summary.verified) {
                 facts.append(el('li', '', 'Every signature and link in the record was checked in your browser.'));
             } else if (browserCheck === false) {
                 facts.append(el('li', '', 'Your browser found a signature, link or key in the record that does not check out.'));
+            } else if (browserCheck === true && !summary.verified) {
+                facts.append(el('li', '', 'Your browser found the record intact, but POSSE does not trust a key '
+                    + 'that signed it, or found another problem with it.'));
             } else if (!keysPinned(summary.key_ids || [], proofKeyPins)) {
                 facts.append(el('li', '', 'The record is signed by a key this site does not list as its own.'));
             } else {
@@ -1258,7 +1262,7 @@
             const head = el('tr');
             head.append(el('th', '', 'Version'), el('th', '', 'Saved'), el('th', 'num', 'Words'), el('th', 'num', 'Change'));
             table.append(head);
-            const entries = log.entries;
+            const entries = log.entries.filter(e => e && Number.isInteger(e.words) && Number.isInteger(e.n));
             for (let i = entries.length - 1; i >= 0; i--) {
                 const entry = entries[i];
                 const delta = i > 0 ? entry.words - entries[i - 1].words : entry.words;
@@ -1286,15 +1290,28 @@
             body.replaceChildren(facts, tableWrap, note);
         }
 
-        function renderProof(summary) {
+        function logMatchesSummary(log, summary) {
+            const entries = Array.isArray(log.entries) ? log.entries : [];
+            return entries.length === summary.versions && entries.length > 0
+                && entries[entries.length - 1].words === summary.words;
+        }
+
+        function renderProof(initialSummary) {
+            let summary = initialSummary;
+            const summaryPath = `/api/proof/${encodeURIComponent(proofPostId)}`;
             const headline = el('div', 'writing-proof-summary');
-            let badge = badgeFor(summary);
-            headline.append(
-                badge,
-                el('span', '', `${plural(summary.versions, 'signed version')} · ${plural(summary.words, 'word')}`)
-            );
-            const range = el('div', 'writing-proof-range',
-                `Written ${formatDateTime(summary.first_saved)} – ${formatDateTime(summary.last_saved)}`);
+            const range = el('div', 'writing-proof-range');
+            let badge;
+
+            function renderHeadline() {
+                badge = badgeFor(summary);
+                headline.replaceChildren(
+                    badge,
+                    el('span', '', `${plural(summary.versions, 'signed version')} · ${plural(summary.words, 'word')}`)
+                );
+                range.textContent = `Written ${formatDateTime(summary.first_saved)} – ${formatDateTime(summary.last_saved)}`;
+            }
+            renderHeadline();
 
             const details = el('details', 'writing-proof-details');
             details.append(el('summary', '', 'Show the writing history'));
@@ -1305,7 +1322,20 @@
             details.addEventListener('toggle', async () => {
                 if (!details.open || loaded) return;
                 loaded = true;
-                const log = await fetchJson(summary.log_url);
+                let log = await fetchJson(summary.log_url);
+                if (log && !logMatchesSummary(log, summary)) {
+                    // A save may have landed since the page loaded: fetch both
+                    // again, bypassing the browser cache, before judging.
+                    const [freshSummary, freshLog] = await Promise.all([
+                        fetchJson(summaryPath, { cache: 'no-store' }),
+                        fetchJson(summary.log_url, { cache: 'no-store' }),
+                    ]);
+                    if (freshSummary && freshSummary.versions > 0) {
+                        summary = freshSummary;
+                        renderHeadline();
+                    }
+                    if (freshLog) log = freshLog;
+                }
                 if (!log || !Array.isArray(log.entries)) {
                     body.textContent = 'The writing history could not be loaded.';
                     loaded = false;
@@ -1319,7 +1349,12 @@
                     badge.replaceWith(failed);
                     badge = failed;
                 }
-                renderDetails(body, summary, log, browserCheck);
+                try {
+                    renderDetails(body, summary, log, browserCheck);
+                } catch (error) {
+                    console.error('Failed to show writing history:', error);
+                    body.textContent = 'The writing history could not be shown.';
+                }
             });
 
             proofWidget.replaceChildren(headline, range, details);
