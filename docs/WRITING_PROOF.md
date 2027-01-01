@@ -194,7 +194,9 @@ for the post. POSSE's URL is derived from `posse_api_url` by dropping
   key's id matches the key, and every link, hash and Ed25519 signature. If
   any check fails, the badge changes to **✗ Not verified**. If the log and
   the summary disagree, because the author saved after the page loaded, the
-  widget fetches both again, bypassing the browser cache, before judging. Browsers without
+  widget fetches both again, bypassing the browser cache, before judging. If
+  that fails or they still disagree, the box says the history couldn't be
+  loaded rather than calling it unverified. Browsers without
   Ed25519 support fall back to POSSE's own check, and the box says so. Below
   that, a table lists each version (newest first) with its save time, word
   count and the change from the previous version, plus a link to download

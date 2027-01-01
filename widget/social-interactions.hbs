@@ -1191,7 +1191,8 @@
                     try {
                         keys[id] = await crypto.subtle.importKey('raw', raw, { name: 'Ed25519' }, false, ['verify']);
                     } catch (e) {
-                        return null;  // No Ed25519 in this browser.
+                        if (e && e.name === 'NotSupportedError') return null;  // No Ed25519 in this browser.
+                        return false;
                     }
                 }
 
@@ -1322,24 +1323,27 @@
             details.addEventListener('toggle', async () => {
                 if (!details.open || loaded) return;
                 loaded = true;
+                const unavailable = () => {
+                    body.textContent = 'The writing history could not be loaded. Close and reopen to try again.';
+                    loaded = false;
+                };
                 let log = await fetchJson(summary.log_url);
-                if (log && !logMatchesSummary(log, summary)) {
+                if (!log || !Array.isArray(log.entries)) return unavailable();
+                if (!logMatchesSummary(log, summary)) {
                     // A save may have landed since the page loaded: fetch both
-                    // again, bypassing the browser cache, before judging.
+                    // again, bypassing the browser cache. Judge only a pair that
+                    // agrees; anything else is a load problem, not tampering.
                     const [freshSummary, freshLog] = await Promise.all([
                         fetchJson(summaryPath, { cache: 'no-store' }),
                         fetchJson(summary.log_url, { cache: 'no-store' }),
                     ]);
-                    if (freshSummary && freshSummary.versions > 0) {
-                        summary = freshSummary;
-                        renderHeadline();
+                    if (!freshSummary || !(freshSummary.versions > 0) || !freshLog
+                        || !Array.isArray(freshLog.entries) || !logMatchesSummary(freshLog, freshSummary)) {
+                        return unavailable();
                     }
-                    if (freshLog) log = freshLog;
-                }
-                if (!log || !Array.isArray(log.entries)) {
-                    body.textContent = 'The writing history could not be loaded.';
-                    loaded = false;
-                    return;
+                    summary = freshSummary;
+                    log = freshLog;
+                    renderHeadline();
                 }
                 const browserCheck = await verifyInBrowser(log, {
                     postId: proofPostId, versions: summary.versions, words: summary.words, pins: proofKeyPins,
