@@ -688,8 +688,12 @@ class InteractionDataStore:
                 tuple(entry[c] for c in self._PROOF_ENTRY_COLUMNS),
             )
 
-    def get_proof_entries(self, post_id: str) -> list[Dict[str, Any]]:
-        """Return a post's writing proof entries in chain order."""
+    def get_proof_entries(self, post_id: str, raise_errors: bool = False) -> list[Dict[str, Any]]:
+        """Return a post's writing proof entries in chain order.
+
+        With ``raise_errors``, a read error raises sqlite3.Error instead of
+        looking like an empty history.
+        """
         try:
             with self._connect() as conn:
                 rows = conn.execute(
@@ -699,6 +703,8 @@ class InteractionDataStore:
                 ).fetchall()
             return [dict(row) for row in rows]
         except sqlite3.Error as e:
+            if raise_errors:
+                raise
             logger.error(f"Failed to read writing proof entries for post_id={post_id}: {e}")
             return []
 
@@ -757,12 +763,13 @@ class InteractionDataStore:
                 (post_id, deleted_at),
             )
 
-    def get_proof_keys(self) -> Dict[str, bytes]:
+    def get_proof_keys(self, raise_errors: bool = False) -> Dict[str, bytes]:
         """Return every known signing public key as ``{key_id: raw bytes}``.
 
         These come from the same database as the entries, so they say which
         key an entry names, not whether to trust it. Rows that don't decode
-        are skipped.
+        are skipped. With ``raise_errors``, a read error raises sqlite3.Error
+        instead of looking like an empty key table.
         """
         try:
             with self._connect() as conn:
@@ -770,6 +777,8 @@ class InteractionDataStore:
                     "SELECT key_id, public_key FROM writing_proof_keys ORDER BY first_used, key_id"
                 ).fetchall()
         except sqlite3.Error as e:
+            if raise_errors:
+                raise
             logger.error(f"Failed to read writing proof keys: {e}")
             return {}
         keys: Dict[str, bytes] = {}

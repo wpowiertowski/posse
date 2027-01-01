@@ -96,9 +96,11 @@ Both endpoints return 404 unless writing proof is enabled and the post is
 **published and public**. Histories of drafts, scheduled, members-only and
 unpublished posts are never served. When the Ghost Content API is configured,
 they also return 404 while Ghost itself says the post doesn't exist or isn't
-public (checked at most once a minute per post), which covers a deletion
-whose webhook never reached POSSE. Both are rate limited like the other
-public APIs.
+public: a `NotFoundError` from Ghost itself, not any 404, checked at most
+once a minute per post or after the next accepted save, with a warning in
+POSSE's log. This covers a deletion whose webhook never reached POSSE. Both
+answer 503 when POSSE can't read its database, and both are rate limited
+like the other public APIs.
 
 ### `GET /api/proof/<post_id>`
 
@@ -128,9 +130,9 @@ A summary for the Ghost widget. Like `/api/interactions`, it is restricted to
   [what that guarantees](#what-the-signatures-do-and-dont-guarantee)). The
   result is cached until any entry changes.
 - `live_match`: the live post, fetched through the Ghost Content API
-  (`ghost.content_api`, with a 5-second timeout) and fingerprinted with the
+  (`ghost.content_api`, with a 2-second timeout) and fingerprinted with the
   latest entry's salt, matches the latest entry. The live content is cached
-  for 5 minutes, or until the next recorded save. If Ghost can't be reached
+  for 5 minutes, or until POSSE accepts another save of the post. If Ghost can't be reached
   (a timeout, connection error or server error), POSSE doesn't call the
   Content API for any post for 15 seconds; a post Ghost reports missing
   doesn't trigger this. It is `null` when the Content API isn't configured, the

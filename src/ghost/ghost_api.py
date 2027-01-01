@@ -227,8 +227,10 @@ class GhostContentAPIClient:
         down. Errors are logged without the request URL, which holds the key.
 
         Raises:
-            GhostPostNotFound: Ghost answered 404, or with no post.
-            GhostAPIUnavailable: anything else went wrong.
+            GhostPostNotFound: Ghost answered with its NotFoundError, or with
+                an empty list of posts.
+            GhostAPIUnavailable: anything else, including a 404 that isn't
+                Ghost's (a wrong URL or a proxy).
         """
         if not self.enabled:
             raise GhostAPIUnavailable("Ghost Content API client is not enabled")
@@ -240,15 +242,26 @@ class GhostContentAPIClient:
             )
         except requests.exceptions.RequestException as e:
             raise GhostAPIUnavailable(type(e).__name__) from None
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise GhostAPIUnavailable(f"HTTP {response.status_code}, not Ghost JSON")
         if response.status_code == 404:
-            raise GhostPostNotFound(post_id)
+            # Only Ghost's own "not found": a 404 from a wrong URL or a proxy
+            # says nothing about the post.
+            errors = body.get("errors")
+            if (isinstance(errors, list) and errors and isinstance(errors[0], dict)
+                    and errors[0].get("type") == "NotFoundError"):
+                raise GhostPostNotFound(post_id)
+            raise GhostAPIUnavailable("HTTP 404, not from Ghost")
         if not response.ok:
             raise GhostAPIUnavailable(f"HTTP {response.status_code}")
-        try:
-            posts = response.json().get("posts")
-        except (ValueError, AttributeError):
-            raise GhostAPIUnavailable("invalid JSON") from None
-        if not isinstance(posts, list) or not posts or not isinstance(posts[0], dict):
+        posts = body.get("posts")
+        if not isinstance(posts, list):
+            raise GhostAPIUnavailable("no posts in the response")
+        if not posts or not isinstance(posts[0], dict):
             raise GhostPostNotFound(post_id)
         return posts[0]
 

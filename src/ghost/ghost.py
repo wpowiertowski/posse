@@ -1106,8 +1106,11 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             logger.error(f"Failed to record writing proof for post {post_id}", exc_info=True)
             return jsonify({"status": "error", "message": "Internal server error"}), 500
 
-        if result["recorded"]:
+        if result["reason"] in ("changed", "unchanged"):
+            # Any accepted save can change what Ghost shows (content, or a
+            # republish), so look the live post up afresh.
             live_text_cache.pop(post_id, None)
+        if result["recorded"]:
             logger.info(f"Writing proof: post {post_id} version {result['n']} recorded")
         else:
             logger.debug(f"Writing proof: post {post_id} save not recorded ({result['reason']})")
@@ -1877,7 +1880,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     verified_cache: "OrderedDict[tuple[str, str, tuple[tuple[str, bytes], ...]], bool]" = OrderedDict()
     VERIFIED_CACHE_SIZE = 256
     # The Content API is called while a widget request waits: keep it short.
-    LIVE_POST_TIMEOUT_SECONDS = 5
+    LIVE_POST_TIMEOUT_SECONDS = 2
 
     def _live_post_text(post_id: str) -> tuple[str, Optional[str]]:
         """The live post via the Ghost Content API.
@@ -1903,6 +1906,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             post = ghost_api_client.fetch_public_post(post_id, timeout=LIVE_POST_TIMEOUT_SECONDS)
         except GhostPostNotFound:
             # One missing post says nothing about Ghost's health: no back-off.
+            logger.warning(f"Writing proof: Ghost reports post {post_id} missing; not serving its history")
             result = ("gone", None)
             ttl = LIVE_GONE_TTL_SECONDS
         except Exception as e:  # GhostAPIUnavailable, or anything unexpected
@@ -1949,18 +1953,29 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         """Return (post record, entries, keys) for a published, public post, else None.
 
         Histories of drafts, scheduled, members-only and unpublished posts are
-        never served.
+        never served. Raises sqlite3.Error when the database can't be read,
+        so a read error can't pass for a missing history or missing keys.
         """
         from interactions.storage import InteractionDataStore
 
         if not validate_ghost_post_id(post_id):
             return None
         store = InteractionDataStore(current_app.config.get("INTERACTIONS_STORAGE_PATH", "./data"))
-        post = store.get_proof_post(post_id)
+        post = store.get_proof_post(post_id, raise_errors=True)
         if not post or post["status"] != "published" or post["visibility"] != "public":
             return None
-        entries = store.get_proof_entries(post_id)
-        return (post, entries, store.get_proof_keys()) if entries else None
+        entries = store.get_proof_entries(post_id, raise_errors=True)
+        return (post, entries, store.get_proof_keys(raise_errors=True)) if entries else None
+
+    def _load_public_proof(post_id: str):
+        """_public_proof, with a read error turned into a 503 response."""
+        import sqlite3
+
+        try:
+            return _public_proof(post_id), None
+        except sqlite3.Error:
+            logger.error(f"Writing proof: could not read the history of post {post_id}", exc_info=True)
+            return None, (jsonify({"error": "Temporarily unavailable"}), 503)
 
     def _proof_rate_limited() -> bool:
         if not current_app.config.get("RATE_LIMIT_ENABLED", True):
@@ -1998,7 +2013,9 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         if allowed_referrers and not validate_referrer(request.headers.get("Referer"), allowed_referrers):
             return jsonify({"error": "Forbidden"}), 403
 
-        proof = _public_proof(post_id)
+        proof, error = _load_public_proof(post_id)
+        if error is not None:
+            return error
         if proof is None:
             return jsonify({"error": "Not found"}), 404
         post, entries, keys = proof
@@ -2040,7 +2057,9 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         if _proof_rate_limited():
             return jsonify({"error": "Too many requests"}), 429
 
-        proof = _public_proof(post_id)
+        proof, error = _load_public_proof(post_id)
+        if error is not None:
+            return error
         if proof is None:
             return jsonify({"error": "Not found"}), 404
         post, entries, keys = proof

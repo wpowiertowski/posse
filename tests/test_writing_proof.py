@@ -806,6 +806,33 @@ class TestProofApi:
             client.get(f"/api/proof/{POST_ID}")
         assert ghost.fetch_public_post.call_count == 3
 
+    def test_republish_clears_a_cached_gone(self, tmp_path):
+        # Ghost briefly reported the post missing (unpublished), then it is
+        # republished with the same text: the history must come back at once.
+        ghost = _ghost_client()
+        ghost.fetch_public_post.side_effect = GhostPostNotFound(POST_ID)
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+            ghost.fetch_public_post.side_effect = None
+            republished = _post("<p>one two three</p>", title="Post", updated_at="2027-01-01T10:10:00.000Z",
+                                status="published")
+            assert _signed_post(client, {"post": {"current": republished}}).get_json()["reason"] == "unchanged"
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 200
+
+    def test_database_read_error_is_503_not_a_false_result(self, tmp_path, monkeypatch):
+        import sqlite3
+        app = _api_app(tmp_path)
+        _write_history(app)
+
+        def fail(self, raise_errors=False):
+            raise sqlite3.OperationalError("database is locked")
+        monkeypatch.setattr(InteractionDataStore, "get_proof_keys", fail)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 503
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 503
+
     def test_log_is_revalidated_by_shared_caches(self, tmp_path):
         app = _api_app(tmp_path)
         _write_history(app)
@@ -866,7 +893,7 @@ class TestProofApi:
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
             client.get(f"/api/proof/{POST_ID}")
         # Second view served from cache; the lookup uses a short timeout.
-        ghost.fetch_public_post.assert_called_once_with(POST_ID, timeout=5)
+        ghost.fetch_public_post.assert_called_once_with(POST_ID, timeout=2)
 
     def test_recorded_save_refreshes_live_match(self, tmp_path):
         ghost = _ghost_client()
@@ -935,11 +962,28 @@ class TestFetchPublicPost:
         monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(200, {"posts": [{"id": POST_ID}]}))
         assert client.fetch_public_post(POST_ID, timeout=5) == {"id": POST_ID}
 
-    @pytest.mark.parametrize("status,body", [(404, {"errors": []}), (200, {"posts": []})])
+    @pytest.mark.parametrize("status,body", [
+        (404, {"errors": [{"message": "Resource not found error, cannot read post.", "type": "NotFoundError"}]}),
+        (200, {"posts": []}),
+    ])
     def test_not_found(self, client, monkeypatch, status, body):
         import requests
         monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(status, body))
         with pytest.raises(GhostPostNotFound):
+            client.fetch_public_post(POST_ID)
+
+    @pytest.mark.parametrize("status,body", [
+        (404, None),                          # an HTML 404 page: wrong URL or a proxy
+        (404, {"error": "no such route"}),    # another service's JSON
+        (200, {"data": []}),                  # not the Content API
+    ])
+    def test_responses_not_from_ghost_are_unavailable(self, client, monkeypatch, status, body):
+        import requests
+        response = self._response(status, body)
+        if body is None:
+            response.json.side_effect = ValueError("not JSON")
+        monkeypatch.setattr(requests, "get", lambda *a, **k: response)
+        with pytest.raises(GhostAPIUnavailable):
             client.fetch_public_post(POST_ID)
 
     def test_server_error_and_timeout_are_unavailable(self, client, monkeypatch):
