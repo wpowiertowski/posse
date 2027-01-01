@@ -200,6 +200,18 @@ class TestRecordSave:
         result = record_save(store, signer, _post("<p>x</p>", updated_at=t), previous={"html": "<p>y</p>"})
         assert result == {"recorded": True, "reason": "changed", "n": 3}
 
+    def test_status_does_not_move_ahead_of_a_failed_entry(self, store, signer):
+        import sqlite3
+        record_save(store, signer, _post("<p>draft</p>"))
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("CREATE TRIGGER fail_insert BEFORE INSERT ON writing_proof_entries "
+                         "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        with pytest.raises(sqlite3.Error):
+            record_save(store, signer, _post("<p>final</p>", updated_at="2027-01-01T10:01:00.000Z",
+                                             status="published"))
+        assert store.get_proof_post(POST_ID)["status"] == "draft"
+        assert len(store.get_proof_entries(POST_ID)) == 1
+
     def test_read_error_fails_instead_of_skipping_checks(self, store, signer, monkeypatch):
         import sqlite3
         record_save(store, signer, _post(status="published"))
@@ -497,6 +509,21 @@ class TestPostSavedWebhook:
         store = InteractionDataStore(str(tmp_path))
         assert store.get_proof_post(POST_ID)["status"] == "deleted"
         assert len(store.get_proof_entries(POST_ID)) == 1
+
+    def test_post_deleted_leaves_no_record_when_disabled(self, tmp_path):
+        with _app(tmp_path, enabled=False).test_client() as client:
+            body = json.dumps({"post": {"current": {}, "previous": {"id": POST_ID, "title": "Draft"}}}).encode()
+            ts = str(int(time.time() * 1000))
+            mac = hmac.new(SECRET.encode(), body + ts.encode(), hashlib.sha256).hexdigest()
+            client.post("/webhook/ghost/post-deleted", data=body, content_type="application/json",
+                        headers={"X-Ghost-Signature": f"sha256={mac}, t={ts}"})
+        assert InteractionDataStore(str(tmp_path)).get_proof_post(POST_ID) is None
+
+    def test_empty_config_sections_start(self, tmp_path):
+        config = {"interactions": {"cache_directory": str(tmp_path)}, "writing_proof": None, "security": None,
+                  "cors": None, "webmention_reply": None, "webmention_receiver": None}
+        app = create_app(Queue(), config=config)
+        assert app.config["WRITING_PROOF_SIGNER"] is None
 
     def test_unsigned_post_deleted_does_not_hide_history(self, tmp_path):
         # Recorded while a secret was configured; later the app runs without

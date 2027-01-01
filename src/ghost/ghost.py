@@ -685,7 +685,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
 
     # Configure CORS to allow requests from the blog domain(s)
     # Read origins from config.yml
-    cors_config = config.get("cors", {})
+    cors_config = config.get("cors") or {}
     if cors_config.get("enabled", False):
         cors_origins = cors_config.get("origins", [])
         if cors_origins:
@@ -713,7 +713,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
     # Security Configuration
     # =================================================================
-    security_config = config.get("security", {})
+    security_config = config.get("security") or {}
 
     # Allowed referrers for interactions endpoint
     # If empty, referrer validation is disabled (backward compatible)
@@ -775,7 +775,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
     # Webmention Reply Configuration
     # =================================================================
-    reply_config = config.get("webmention_reply", {})
+    reply_config = config.get("webmention_reply") or {}
     app.config["REPLY_ENABLED"] = reply_config.get("enabled", False)
     app.config["REPLY_ALLOWED_TARGET_ORIGINS"] = reply_config.get("allowed_target_origins", [])
     app.config["REPLY_BLOG_NAME"] = reply_config.get("blog_name", "Blog")
@@ -793,7 +793,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     app.config["REPLY_TURNSTILE_SECRET_KEY"] = turnstile_secret
 
     # Storage path for replies (same SQLite DB as interactions)
-    app.config["INTERACTIONS_STORAGE_PATH"] = config.get("interactions", {}).get("cache_directory", "./data")
+    app.config["INTERACTIONS_STORAGE_PATH"] = (config.get("interactions") or {}).get("cache_directory", "./data")
 
     if app.config["REPLY_ENABLED"]:
         logger.info("Webmention reply form enabled for %d origin(s)", len(app.config['REPLY_ALLOWED_TARGET_ORIGINS']))
@@ -801,7 +801,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
     # Writing Proof Configuration
     # =================================================================
-    proof_config = config.get("writing_proof", {})
+    proof_config = config.get("writing_proof") or {}
     app.config["WRITING_PROOF_SIGNER"] = None
     app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset()
     if proof_config.get("enabled", False):
@@ -844,7 +844,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
     # Webmention Receiver Configuration
     # =================================================================
-    receiver_config = config.get("webmention_receiver", {})
+    receiver_config = config.get("webmention_receiver") or {}
     app.config["RECEIVER_ENABLED"] = receiver_config.get("enabled", False)
     app.config["RECEIVER_ALLOWED_TARGET_ORIGINS"] = receiver_config.get("allowed_target_origins", [])
     app.config["RECEIVER_RATE_LIMIT"] = receiver_config.get("rate_limit", 10)
@@ -1176,8 +1176,11 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
                 }), 400
 
             # Stop serving the post's writing history; the signed chain is kept.
-            # Only for signed requests: otherwise anyone could hide a history.
-            if post_id != "unknown" and current_app.config.get("GHOST_WEBHOOK_SECRET"):
+            # Only for signed requests (otherwise anyone could hide a history)
+            # and only when writing proof is on (otherwise there is nothing
+            # to hide, and no record should be left behind).
+            if (post_id != "unknown" and current_app.config.get("GHOST_WEBHOOK_SECRET")
+                    and current_app.config.get("WRITING_PROOF_SIGNER") is not None):
                 try:
                     from interactions.storage import InteractionDataStore
                     InteractionDataStore(

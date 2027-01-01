@@ -334,7 +334,7 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
             # it a genuine revert): an older save arriving late.
             return {"recorded": False, "reason": "stale", "n": last_n}
 
-        store.put_proof_post({
+        post_record = {
             "post_id": post_id,
             "title": (post.get("title") or "") if public else "",
             "url": (post.get("url") or "") if public else "",
@@ -342,13 +342,13 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
             "visibility": visibility,
             "updated_at": saved,
             "gated": GATED_BLOCK_MARKER in html,
-        })
+        }
 
         if last and salted_digest(last["salt"], content["text"]) == last["digest"]:
+            store.put_proof_post(post_record)
             return {"recorded": False, "reason": "unchanged", "n": last_n}
 
         salt = secrets.token_hex(SALT_BYTES)
-        store.put_proof_key(signer.key_id, signer.public_key_bytes.hex())
         entry = signer.sign_entry({
             "format": FORMAT,
             "post_id": post_id,
@@ -362,7 +362,7 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
         })
         entry["salt"] = salt
         entry["replaced"] = None if replaced_text is None else salted_digest(salt, replaced_text)
-        store.insert_proof_entry(entry)
+        store.record_proof_version(post_record, signer.key_id, signer.public_key_bytes.hex(), entry)
         return {"recorded": True, "reason": "changed", "n": entry["n"]}
 
 

@@ -102,8 +102,12 @@ For each save, POSSE compares the content with the post's latest entry:
   retried): ignored, status included. Ghost's timestamps have whole-second
   precision, so for two saves in the same second POSSE also uses the
   webhook's `post.previous`: a save with the latest entry's timestamp and the
-  content that entry replaced is ignored. Without `post.previous` the order
-  they arrive in wins.
+  content that entry replaced is ignored, unless its own `post.previous` is
+  the latest entry's content (a genuine revert). Without `post.previous` the
+  order they arrive in wins. One case can't be told apart: two same-second
+  saves that swap the content back and forth (A→B, then B→A), delivered in
+  reverse, look like a revert, so the history ends on the earlier content
+  until the next save (and `live_match` shows the difference meanwhile).
 - **Post deleted in Ghost:** later saves are ignored and the history is no
   longer served, even if POSSE had no history for the post yet. The entries
   are kept.

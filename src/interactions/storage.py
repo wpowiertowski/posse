@@ -636,15 +636,52 @@ class InteractionDataStore:
         "recorded", "previous", "hash", "signature", "salt", "replaced",
     )
 
-    def insert_proof_entry(self, entry: Dict[str, Any]) -> None:
-        """Append a signed writing proof entry.
+    def _put_proof_post(self, conn: sqlite3.Connection, post: Dict[str, Any]) -> None:
+        conn.execute(
+            """
+            INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at, gated)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(post_id) DO UPDATE SET
+                title = excluded.title,
+                url = excluded.url,
+                status = excluded.status,
+                visibility = excluded.visibility,
+                updated_at = excluded.updated_at,
+                gated = excluded.gated
+            """,
+            (
+                post["post_id"], post["title"], post["url"][:self._MAX_URL_LENGTH],
+                post["status"], post["visibility"], post["updated_at"],
+                1 if post.get("gated") else 0,
+            ),
+        )
 
-        Raises sqlite3.Error on failure: a silently dropped entry would break
-        the chain, so the caller must see it.
+    def put_proof_post(self, post: Dict[str, Any]) -> None:
+        """Upsert the latest known title, URL, status and visibility of a post.
+
+        ``gated`` records whether the latest save holds content shown only to
+        some visitors.
+        """
+        with self._connect() as conn:
+            self._put_proof_post(conn, post)
+
+    def record_proof_version(self, post: Dict[str, Any], key_id: str, public_key_hex: str,
+                             entry: Dict[str, Any]) -> None:
+        """Store a post's status record, its signing key and a new signed entry.
+
+        All three are written in one SQLite transaction, so the status can't
+        move ahead of the entry it describes. Raises sqlite3.Error on failure:
+        a silently dropped entry would break the chain, so the caller must see
+        it.
         """
         columns = ", ".join(self._PROOF_ENTRY_COLUMNS)
         placeholders = ", ".join("?" for _ in self._PROOF_ENTRY_COLUMNS)
         with self._connect() as conn:
+            self._put_proof_post(conn, post)
+            conn.execute(
+                "INSERT OR IGNORE INTO writing_proof_keys (key_id, public_key) VALUES (?, ?)",
+                (key_id, public_key_hex),
+            )
             conn.execute(
                 f"INSERT INTO writing_proof_entries ({columns}) VALUES ({placeholders})",
                 tuple(entry[c] for c in self._PROOF_ENTRY_COLUMNS),
@@ -676,32 +713,6 @@ class InteractionDataStore:
                 (post_id,),
             ).fetchone()
         return dict(row) if row else None
-
-    def put_proof_post(self, post: Dict[str, Any]) -> None:
-        """Upsert the latest known title, URL, status and visibility of a post.
-
-        ``gated`` records whether the latest save holds content shown only to
-        some visitors.
-        """
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at, gated)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(post_id) DO UPDATE SET
-                    title = excluded.title,
-                    url = excluded.url,
-                    status = excluded.status,
-                    visibility = excluded.visibility,
-                    updated_at = excluded.updated_at,
-                    gated = excluded.gated
-                """,
-                (
-                    post["post_id"], post["title"], post["url"][:self._MAX_URL_LENGTH],
-                    post["status"], post["visibility"], post["updated_at"],
-                    1 if post.get("gated") else 0,
-                ),
-            )
 
     def get_proof_post(self, post_id: str, raise_errors: bool = False) -> Optional[Dict[str, Any]]:
         """Return the stored status record for a post with a writing proof, or None.
@@ -741,14 +752,6 @@ class InteractionDataStore:
                 ON CONFLICT(post_id) DO UPDATE SET status = 'deleted', title = '', url = ''
                 """,
                 (post_id,),
-            )
-
-    def put_proof_key(self, key_id: str, public_key_hex: str) -> None:
-        """Remember a signing public key (raw bytes as hex); no-op if known."""
-        with self._connect() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO writing_proof_keys (key_id, public_key) VALUES (?, ?)",
-                (key_id, public_key_hex),
             )
 
     def get_proof_keys(self) -> Dict[str, bytes]:
