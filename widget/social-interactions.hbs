@@ -48,6 +48,12 @@
     </style>
     {{/if}}
 
+    {{!-- Indent for nested replies. :where() gives it zero specificity, so a theme's own
+         .webmention-comment--nested rule takes precedence. --}}
+    <style>
+        :where(.webmention-comment--nested) { margin-left: 1rem; padding-left: .75rem; border-left: 2px solid rgba(128, 128, 128, .3); }
+    </style>
+
     {{!-- Webmentions Section --}}
     <div id="webmentions-widget" data-target="{{url absolute="true"}}" data-domain="{{@custom.webmention_domain}}" data-reply-url="{{@custom.webmention_reply_url}}" data-posse-api-url="{{@custom.posse_api_url}}" data-webmention-api-url="{{@custom.webmention_api_url}}">
         <div class="webmentions-container">
@@ -275,11 +281,16 @@
             refreshInterval: 300000
         };
 
+        // Escapes for HTML text and for quoted attribute values: author names from
+        // webmentions are third-party input and go into title="" and alt="".
         function escapeHtmlWm(text) {
             if (!text) return '';
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }
 
         function sanitizeUrlWm(url, fallback = '#') {
@@ -776,11 +787,17 @@
             container.style.display = 'block';
         }
 
+        // A reply preview is only usable if it is an object; skip nulls and other odd values
+        function isReplyPreview(reply) {
+            return reply !== null && typeof reply === 'object' && !Array.isArray(reply);
+        }
+
         // Convert a POSSE reply preview, and the thread beneath it, to the widget's reply shape.
-        // Threads are capped at 10 levels by POSSE; the same limit guards against odd data here.
+        // POSSE keeps up to 10 levels of replies beneath each direct reply to the post; the same
+        // limit guards against odd data here.
         function mapPosseReply(reply, platform, depth = 0) {
             const children = (depth < 10 && Array.isArray(reply.children))
-                ? reply.children.map(child => mapPosseReply(child, platform, depth + 1))
+                ? reply.children.filter(isReplyPreview).map(child => mapPosseReply(child, platform, depth + 1))
                 : [];
             return {
                 type: 'posse',
@@ -805,7 +822,7 @@
             if (posseData.platforms.mastodon) {
                 Object.values(posseData.platforms.mastodon).forEach(account => {
                     if (account.reply_previews && Array.isArray(account.reply_previews)) {
-                        account.reply_previews.forEach(reply => {
+                        account.reply_previews.filter(isReplyPreview).forEach(reply => {
                             replies.push(mapPosseReply(reply, 'mastodon'));
                         });
                     }
@@ -816,7 +833,7 @@
             if (posseData.platforms.bluesky) {
                 Object.values(posseData.platforms.bluesky).forEach(account => {
                     if (account.reply_previews && Array.isArray(account.reply_previews)) {
-                        account.reply_previews.forEach(reply => {
+                        account.reply_previews.filter(isReplyPreview).forEach(reply => {
                             replies.push(mapPosseReply(reply, 'bluesky'));
                         });
                     }
@@ -826,7 +843,11 @@
             return replies;
         }
 
-        // Render one reply and, recursively, the thread beneath it
+        // Replies indent under their parent for this many levels; deeper ones keep the last indent
+        const MAX_REPLY_INDENT = 3;
+
+        // Render one reply and, recursively, the thread beneath it.
+        // depth is the indent level, which stops growing at MAX_REPLY_INDENT.
         function renderReplyHtml(reply, depth) {
             let html = '';
             const name = escapeHtmlWm(reply.author);
@@ -836,7 +857,7 @@
             const timestamp = reply.timestamp;
             const safeSourceUrl = sanitizeUrlWm(reply.url, '#');
 
-            html += `<div class="webmention-comment"${depth > 0 ? ' style="margin-left:1rem;padding-left:0.75rem;border-left:2px solid rgba(128,128,128,0.3)"' : ''}>`;
+            html += `<div class="webmention-comment${depth > 0 ? ' webmention-comment--nested' : ''}">`;
             html += `<div class="webmention-comment-header">`;
 
             if (safePhotoUrl) {
@@ -864,12 +885,15 @@
             }
 
             html += `<a href="${escapeHtmlWm(safeSourceUrl)}" target="_blank" rel="noopener" class="webmention-source-link">View source →</a>`;
-            // The thread beneath this reply, oldest first, stays under its parent
+            // The thread beneath this reply, oldest first. It nests (and indents) under its
+            // parent up to MAX_REPLY_INDENT; past that it follows its parent at the same indent.
+            const nestThread = depth < MAX_REPLY_INDENT;
+            let threadHtml = '';
             (reply.children || [])
                 .slice()
                 .sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0))
-                .forEach(child => { html += renderReplyHtml(child, depth + 1); });
-            html += `</div>`;
+                .forEach(child => { threadHtml += renderReplyHtml(child, nestThread ? depth + 1 : depth); });
+            html += nestThread ? `${threadHtml}</div>` : `</div>${threadHtml}`;
             return html;
         }
 
@@ -879,8 +903,18 @@
             // Combine webmention comments and POSSE replies
             const allReplies = [...posseReplies];
 
+            // URLs of all POSSE replies, nested ones included, so a reply that is also
+            // backfed as a webmention (e.g. by Bridgy) is shown only once
+            const posseReplyUrls = new Set();
+            const collectPosseReplyUrls = reply => {
+                if (reply.url && reply.url !== '#') posseReplyUrls.add(reply.url);
+                (reply.children || []).forEach(collectPosseReplyUrls);
+            };
+            posseReplies.forEach(collectPosseReplyUrls);
+
             // Add webmention comments
             comments.forEach(comment => {
+                if (posseReplyUrls.has(comment.url) || posseReplyUrls.has(comment['wm-source'])) return;
                 const author = comment.author || {};
                 allReplies.push({
                     type: 'webmention',
