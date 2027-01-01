@@ -6,6 +6,7 @@ in a per-post hash chain signed with an Ed25519 key. See docs/WRITING_PROOF.md.
 
 from writing_proof.proof import (
     FORMAT,
+    PUBLISHED_ENTRY_FIELDS,
     ProofSigner,
     canonical_content,
     chain_fingerprint,
@@ -21,6 +22,7 @@ from writing_proof.proof import (
 
 __all__ = [
     "FORMAT",
+    "PUBLISHED_ENTRY_FIELDS",
     "ProofSigner",
     "canonical_content",
     "chain_fingerprint",

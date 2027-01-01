@@ -127,8 +127,8 @@ A summary for the Ghost widget. Like `/api/interactions`, it is restricted to
 - `live_match`: the live post, fetched through the Ghost Content API
   (`ghost.content_api`, with a 5-second timeout) and fingerprinted with the
   latest entry's salt, matches the latest entry. The live content is cached
-  for 5 minutes, or until the next recorded save; a failed lookup is retried
-  after 15 seconds. It is `null` when the Content API isn't configured, the
+  for 5 minutes, or until the next recorded save. After a failed lookup,
+  POSSE doesn't call the Content API for any post for 15 seconds. It is `null` when the Content API isn't configured, the
   post couldn't be read, or the latest save contains cards shown only to
   some visitors (Ghost's `kg-gated-block` markers), which the anonymous
   Content API leaves out. `false` means the live post differs from the last
@@ -155,7 +155,8 @@ a JWK:
 }
 ```
 
-Only the latest entry carries its `salt`, which lets anyone holding the
+Entries hold only the fields shown under [Entry](#entry). Only the latest
+entry also carries its `salt`, which lets anyone holding the
 published post check that entry's `digest`. Earlier entries' salts are never
 published.
 

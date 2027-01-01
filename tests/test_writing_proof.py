@@ -705,6 +705,9 @@ class TestProofApi:
         with app.test_client() as client:
             entries = client.get(f"/api/proof/{POST_ID}/log").get_json()["entries"]
         assert ["salt" in e for e in entries] == [False, False, True]
+        # Nothing else stored with an entry is published.
+        from writing_proof import PUBLISHED_ENTRY_FIELDS
+        assert [set(e) - {"salt"} for e in entries] == [set(PUBLISHED_ENTRY_FIELDS)] * 3
         assert salted_digest(entries[-1]["salt"], "Post\n\none two three") == entries[-1]["digest"]
 
     def test_history_survives_key_change(self, tmp_path):
@@ -757,7 +760,7 @@ class TestProofApi:
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
         ghost.get_post_by_id.assert_not_called()
 
-    def test_failed_live_lookup_is_retried_soon(self, tmp_path, monkeypatch):
+    def test_failed_live_lookup_backs_off_for_every_post(self, tmp_path, monkeypatch):
         ghost = _ghost_client()
         ghost.get_post_by_id.return_value = None
         app = _api_app(tmp_path, ghost_api_client=ghost)
@@ -765,14 +768,44 @@ class TestProofApi:
         clock = [1_000_000.0]
         monkeypatch.setattr("ghost.ghost.time.time", lambda: clock[0])
         with app.test_client() as client:
-            client.get(f"/api/proof/{POST_ID}")
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
             clock[0] += 5
             client.get(f"/api/proof/{POST_ID}")
+            client.get("/api/proof/aaaaaaaaaaaaaaaaaaaaaaaa")
             assert ghost.get_post_by_id.call_count == 1
             clock[0] += 15
             ghost.get_post_by_id.return_value = {"id": POST_ID, "title": "Post", "html": "<p>one two three</p>"}
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
         assert ghost.get_post_by_id.call_count == 2
+
+    def test_replaced_digest_is_never_published(self, tmp_path):
+        app = _api_app(tmp_path)
+        store = InteractionDataStore(app.config["INTERACTIONS_STORAGE_PATH"])
+        signer = app.config["WRITING_PROOF_SIGNER"]
+        record_save(store, signer, _post("<p>draft</p>", title="Post"))
+        record_save(store, signer, _post("<p>final</p>", title="Post", updated_at="2027-01-01T10:01:00.000Z",
+                                         status="published"), previous={"html": "<p>draft</p>"})
+        assert store.get_proof_entries(POST_ID)[-1]["replaced"]
+        with app.test_client() as client:
+            body = client.get(f"/api/proof/{POST_ID}/log").get_data(as_text=True)
+        assert "replaced" not in body
+        assert store.get_proof_entries(POST_ID)[-1]["replaced"] not in body
+
+    def test_repaired_key_row_is_rechecked(self, tmp_path):
+        other = ProofSigner(Ed25519PrivateKey.generate())
+        app = _api_app(tmp_path, trusted_key_ids=[other.key_id])
+        store = _write_history(app)
+        record_save(store, other, _post("<p>one two three four</p>", title="Post",
+                                        updated_at="2027-01-01T10:03:00.000Z", status="published"))
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("UPDATE writing_proof_keys SET public_key = ? WHERE key_id = ?", ("00" * 32, other.key_id))
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is False
+            with sqlite3.connect(store.db_path) as conn:
+                conn.execute("UPDATE writing_proof_keys SET public_key = ? WHERE key_id = ?",
+                             (other.public_key_bytes.hex(), other.key_id))
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["verified"] is True
 
     def test_verification_is_cached_until_the_chain_changes(self, tmp_path, monkeypatch):
         import writing_proof

@@ -1863,13 +1863,16 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
 
     LIVE_TEXT_TTL_SECONDS = 300
-    # A failed lookup is retried soon, so one timeout doesn't hide the live
-    # comparison for long.
-    LIVE_TEXT_FAILURE_TTL_SECONDS = 15
+    # After a failed lookup, no post calls the Content API for this long, so
+    # a hung Ghost blocks the worker at most once per period rather than
+    # once per post.
+    LIVE_LOOKUP_BACKOFF_SECONDS = 15
+    live_lookup_backoff_until = [0.0]
     LIVE_TEXT_CACHE_SIZE = 256
-    # (post_id, chain fingerprint, trusted key ids) -> verified. Keyed by the
-    # content of every entry, so any change to the chain is re-checked.
-    verified_cache: "OrderedDict[tuple[str, str, tuple[str, ...]], bool]" = OrderedDict()
+    # (post_id, chain fingerprint, trusted keys) -> verified. Keyed by the
+    # content of every entry and the bytes of every trusted key, so any
+    # change to either is re-checked.
+    verified_cache: "OrderedDict[tuple[str, str, tuple[tuple[str, bytes], ...]], bool]" = OrderedDict()
     VERIFIED_CACHE_SIZE = 256
     # The Content API is called while a widget request waits: keep it short.
     LIVE_POST_TIMEOUT_SECONDS = 5
@@ -1883,19 +1886,22 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         if cached and cached[0] > now:
             return cached[1]
 
-        text = None
         ghost_api_client = current_app.config.get("GHOST_API_CLIENT")
-        if ghost_api_client and getattr(ghost_api_client, "enabled", False):
-            try:
-                post = ghost_api_client.get_post_by_id(post_id, timeout=LIVE_POST_TIMEOUT_SECONDS)
-            except Exception:
-                logger.warning(f"Writing proof: could not fetch live post {post_id}", exc_info=True)
-                post = None
-            if post:
-                text = canonical_content(post.get("title"), post.get("html"))["text"]
+        if not ghost_api_client or not getattr(ghost_api_client, "enabled", False):
+            return None
+        if now < live_lookup_backoff_until[0]:
+            return None
+        try:
+            post = ghost_api_client.get_post_by_id(post_id, timeout=LIVE_POST_TIMEOUT_SECONDS)
+        except Exception:
+            logger.warning(f"Writing proof: could not fetch live post {post_id}", exc_info=True)
+            post = None
+        if not post:
+            live_lookup_backoff_until[0] = now + LIVE_LOOKUP_BACKOFF_SECONDS
+            return None
 
-        ttl = LIVE_TEXT_TTL_SECONDS if text is not None else LIVE_TEXT_FAILURE_TTL_SECONDS
-        live_text_cache[post_id] = (now + ttl, text)
+        text = canonical_content(post.get("title"), post.get("html"))["text"]
+        live_text_cache[post_id] = (now + LIVE_TEXT_TTL_SECONDS, text)
         live_text_cache.move_to_end(post_id)
         while len(live_text_cache) > LIVE_TEXT_CACHE_SIZE:
             live_text_cache.popitem(last=False)
@@ -1917,7 +1923,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         from writing_proof import chain_fingerprint, verify_entries
 
         trusted = _trusted_keys(keys)
-        cache_key = (post_id, chain_fingerprint(entries), tuple(sorted(trusted)))
+        cache_key = (post_id, chain_fingerprint(entries), tuple(sorted(trusted.items())))
         if cache_key in verified_cache:
             verified_cache.move_to_end(cache_key)
             return verified_cache[cache_key]
@@ -2006,7 +2012,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         Only the latest entry carries its salt, so earlier, unpublished
         versions can't be confirmed by guessing their text.
         """
-        from writing_proof import public_jwk
+        from writing_proof import PUBLISHED_ENTRY_FIELDS, public_jwk
 
         signer = current_app.config.get("WRITING_PROOF_SIGNER")
         if signer is None:
@@ -2019,7 +2025,10 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             return jsonify({"error": "Not found"}), 404
         post, entries, keys = proof
 
-        published = [{k: v for k, v in e.items() if k != "salt"} for e in entries]
+        # Whitelist: everything else stored with an entry (salts, the
+        # digest of the content it replaced) would let readers confirm
+        # guesses at unpublished drafts.
+        published = [{k: e[k] for k in PUBLISHED_ENTRY_FIELDS} for e in entries]
         published[-1]["salt"] = entries[-1]["salt"]
         used = sorted({e["key_id"] for e in entries})
         response = jsonify({

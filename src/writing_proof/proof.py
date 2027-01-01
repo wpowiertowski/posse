@@ -64,6 +64,9 @@ KEY_ID_HEX_CHARS = 32  # 128 bits: long enough to pin a key by its id
 GATED_BLOCK_MARKER = "<!--kg-gated-block:begin"
 
 SIGNED_FIELDS = ("format", "post_id", "n", "key_id", "digest", "words", "saved", "recorded", "previous")
+# What the public log holds of each entry. The latest entry also carries its
+# salt; nothing else stored with an entry is ever published.
+PUBLISHED_ENTRY_FIELDS = SIGNED_FIELDS + ("hash", "signature")
 
 # Elements whose boundaries separate words. Inline elements (a, strong, em…)
 # do not, so "foo<b>bar</b>" stays one word.
