@@ -695,3 +695,11 @@ class InteractionDataStore:
         except sqlite3.Error as e:
             logger.error(f"Failed to read writing proof post for post_id={post_id}: {e}")
             return None
+
+    def mark_proof_post_deleted(self, post_id: str) -> None:
+        """Mark a post deleted in Ghost so its writing history is no longer served."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE writing_proof_posts SET status = 'deleted' WHERE post_id = ?",
+                (post_id,),
+            )

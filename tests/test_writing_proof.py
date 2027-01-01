@@ -278,3 +278,17 @@ class TestPostSavedWebhook:
     def test_signing_key_generated_in_storage(self, tmp_path):
         _app(tmp_path)
         assert (tmp_path / GENERATED_KEY_FILENAME).exists()
+
+    def test_post_deleted_webhook_marks_history_deleted(self, tmp_path):
+        app = _app(tmp_path)
+        with app.test_client() as client:
+            _signed_post(client, {"post": {"current": _post(status="published")}})
+            body = json.dumps({"post": {"current": {}, "previous": {"id": POST_ID, "title": "Draft"}}}).encode()
+            ts = str(int(time.time() * 1000))
+            mac = hmac.new(SECRET.encode(), body + ts.encode(), hashlib.sha256).hexdigest()
+            resp = client.post("/webhook/ghost/post-deleted", data=body, content_type="application/json",
+                               headers={"X-Ghost-Signature": f"sha256={mac}, t={ts}"})
+        assert resp.status_code == 200
+        store = InteractionDataStore(str(tmp_path))
+        assert store.get_proof_post(POST_ID)["status"] == "deleted"
+        assert len(store.get_proof_entries(POST_ID)) == 1

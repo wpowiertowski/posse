@@ -1146,6 +1146,16 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
                     "message": "Invalid post ID format",
                 }), 400
 
+            # Stop serving the post's writing history; the signed chain is kept.
+            if post_id != "unknown":
+                try:
+                    from interactions.storage import InteractionDataStore
+                    InteractionDataStore(
+                        current_app.config.get("INTERACTIONS_STORAGE_PATH", "./data")
+                    ).mark_proof_post_deleted(post_id)
+                except Exception:
+                    logger.warning(f"Could not mark writing proof of deleted post {post_id}", exc_info=True)
+
             # Validate URL scheme if provided
             if post_url:
                 try:
