@@ -92,15 +92,19 @@ entries until their next save.
 
 ## Public API
 
-Both endpoints return 404 unless writing proof is enabled and the post is
-**published and public**. Histories of drafts, scheduled, members-only and
-unpublished posts are never served. When the Ghost Content API is configured,
-they also return 404 while Ghost itself says the post doesn't exist or isn't
-public: a `NotFoundError` from Ghost itself, not any 404, checked at most
-once a minute per post or after the next accepted save, with a warning in
-POSSE's log. This covers a deletion whose webhook never reached POSSE. Both
-answer 503 when POSSE can't read its database, and both are rate limited
-like the other public APIs.
+A history is shown only for a post that is **published and public**. Histories
+of drafts, scheduled, members-only and unpublished posts are never served.
+When the Ghost Content API is configured, Ghost must agree: a post Ghost itself
+reports missing (its `NotFoundError`, not any 404; checked at most once a
+minute per post or after the next accepted save, with a warning in POSSE's
+log) has no history to show either. This covers a deletion whose webhook
+never reached POSSE.
+
+For a post with nothing to show, the log answers 404 and the summary answers
+`{"versions": 0}`, the same for every such post, so the widget's request
+doesn't fail and nothing is revealed. With writing proof disabled, both
+answer 404. Both answer 503 when POSSE can't read its database, and both are
+rate limited like the other public APIs.
 
 ### `GET /api/proof/<post_id>`
 

@@ -805,8 +805,10 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     app.config["WRITING_PROOF_SIGNER"] = None
     app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset()
     # post_id -> (expires_at, (state, canonical text)) of the live post, so
-    # widget views don't each call the Ghost Content API. A recorded save
-    # drops the post's entry.
+    # widget views don't each call the Ghost Content API. An accepted save
+    # drops the post's entry. Like the other writing proof caches, it lives
+    # in this process: POSSE runs one worker (gunicorn_config.py), and with
+    # more each worker would keep its own, invalidated only by saves it sees.
     live_text_cache: "OrderedDict[str, tuple[float, tuple[str, Optional[str]]]]" = OrderedDict()
     if proof_config.get("enabled", False):
         from writing_proof import load_signer
@@ -1909,8 +1911,12 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             logger.warning(f"Writing proof: Ghost reports post {post_id} missing; not serving its history")
             result = ("gone", None)
             ttl = LIVE_GONE_TTL_SECONDS
-        except Exception as e:  # GhostAPIUnavailable, or anything unexpected
+        except GhostAPIUnavailable as e:
             logger.warning(f"Writing proof: could not fetch live post {post_id}: {e}")
+            live_lookup_backoff_until[0] = now + LIVE_LOOKUP_BACKOFF_SECONDS
+            return ("unknown", None)
+        except Exception:
+            logger.warning(f"Writing proof: unexpected error fetching live post {post_id}", exc_info=True)
             live_lookup_backoff_until[0] = now + LIVE_LOOKUP_BACKOFF_SECONDS
             return ("unknown", None)
         else:
@@ -1988,13 +1994,20 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         record_request(client_ip)
         return False
 
+    def _no_history():
+        response = jsonify({"versions": 0})
+        response.headers["Cache-Control"] = "private, max-age=60"
+        return response, 200
+
     @app.route("/api/proof/<post_id>", methods=["GET"])
     def get_writing_proof_summary(post_id: str):
         """Summary of a post's signed writing history, for the Ghost widget.
 
-        404 unless writing proof is enabled and the post is published and
-        public, in POSSE's record and, when the Content API is configured, in
-        Ghost. ``verified`` checks the whole chain against the trusted keys
+        ``{"versions": 0}`` unless the post is published and public, in
+        POSSE's record and, when the Content API is configured, in Ghost: the
+        same answer for every post without a history to show, so it reveals
+        nothing, and the widget's request for one doesn't fail. 404 when
+        writing proof is disabled. ``verified`` checks the whole chain against the trusted keys
         (the current one and ``writing_proof.trusted_key_ids``); ``live_match``
         compares the latest fingerprint with the live post under the latest
         salt (null when the Ghost Content API isn't configured, the post
@@ -2017,13 +2030,13 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         if error is not None:
             return error
         if proof is None:
-            return jsonify({"error": "Not found"}), 404
+            return _no_history()
         post, entries, keys = proof
 
         live_state, live_text = _live_post_text(post_id)
         if live_state == "gone":
             # Deleted or unpublished in Ghost without POSSE hearing of it.
-            return jsonify({"error": "Not found"}), 404
+            return _no_history()
         if post["gated"]:
             live_text = None
         summary = summarize(entries, _chain_verified(post_id, entries, keys), live_text)

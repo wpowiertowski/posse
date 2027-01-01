@@ -675,13 +675,18 @@ class TestProofApi:
         app = _api_app(tmp_path)
         _write_history(app, status=status, visibility=visibility)
         with app.test_client() as client:
-            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+            resp = client.get(f"/api/proof/{POST_ID}")
+            assert resp.status_code == 200 and resp.get_json() == {"versions": 0}
             assert client.get(f"/api/proof/{POST_ID}/log").status_code == 404
 
     def test_unknown_and_malformed_ids(self, tmp_path):
         app = _api_app(tmp_path)
         with app.test_client() as client:
-            assert client.get("/api/proof/aaaaaaaaaaaaaaaaaaaaaaaa").status_code == 404
+            # The summary answers the same for every post without a history,
+            # so the widget's request doesn't fail and nothing is revealed.
+            for post_id in ("aaaaaaaaaaaaaaaaaaaaaaaa", "not-an-id"):
+                resp = client.get(f"/api/proof/{post_id}")
+                assert resp.status_code == 200 and resp.get_json() == {"versions": 0}
             assert client.get("/api/proof/not-an-id/log").status_code == 404
 
     def test_disabled(self, tmp_path):
@@ -794,7 +799,7 @@ class TestProofApi:
         clock = [1_000_000.0]
         monkeypatch.setattr("ghost.ghost.time.time", lambda: clock[0])
         with app.test_client() as client:
-            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+            assert client.get(f"/api/proof/{POST_ID}").get_json() == {"versions": 0}
             assert client.get(f"/api/proof/{POST_ID}/log").status_code == 404
             # The other post is still compared with Ghost.
             assert client.get(f"/api/proof/{other_id}").get_json()["live_match"] is True
@@ -814,12 +819,12 @@ class TestProofApi:
         app = _api_app(tmp_path, ghost_api_client=ghost)
         _write_history(app)
         with app.test_client() as client:
-            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+            assert client.get(f"/api/proof/{POST_ID}").get_json() == {"versions": 0}
             ghost.fetch_public_post.side_effect = None
             republished = _post("<p>one two three</p>", title="Post", updated_at="2027-01-01T10:10:00.000Z",
                                 status="published")
             assert _signed_post(client, {"post": {"current": republished}}).get_json()["reason"] == "unchanged"
-            assert client.get(f"/api/proof/{POST_ID}").status_code == 200
+            assert client.get(f"/api/proof/{POST_ID}").get_json()["versions"] == 3
 
     def test_database_read_error_is_503_not_a_false_result(self, tmp_path, monkeypatch):
         import sqlite3
