@@ -215,6 +215,7 @@ class InteractionDataStore:
                         hash TEXT NOT NULL,
                         signature TEXT NOT NULL,
                         salt TEXT NOT NULL,
+                        replaced TEXT,
                         PRIMARY KEY (post_id, n)
                     )
                     """
@@ -238,7 +239,8 @@ class InteractionDataStore:
                         url TEXT NOT NULL,
                         status TEXT NOT NULL,
                         visibility TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
+                        updated_at TEXT NOT NULL,
+                        gated INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
@@ -631,7 +633,7 @@ class InteractionDataStore:
 
     _PROOF_ENTRY_COLUMNS = (
         "post_id", "n", "format", "key_id", "digest", "words", "saved",
-        "recorded", "previous", "hash", "signature", "salt",
+        "recorded", "previous", "hash", "signature", "salt", "replaced",
     )
 
     def insert_proof_entry(self, entry: Dict[str, Any]) -> None:
@@ -676,22 +678,28 @@ class InteractionDataStore:
         return dict(row) if row else None
 
     def put_proof_post(self, post: Dict[str, Any]) -> None:
-        """Upsert the latest known title, URL, status and visibility of a post."""
+        """Upsert the latest known title, URL, status and visibility of a post.
+
+        ``gated`` records whether the latest save holds content shown only to
+        some visitors.
+        """
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at, gated)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(post_id) DO UPDATE SET
                     title = excluded.title,
                     url = excluded.url,
                     status = excluded.status,
                     visibility = excluded.visibility,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    gated = excluded.gated
                 """,
                 (
                     post["post_id"], post["title"], post["url"][:self._MAX_URL_LENGTH],
                     post["status"], post["visibility"], post["updated_at"],
+                    1 if post.get("gated") else 0,
                 ),
             )
 
@@ -700,20 +708,32 @@ class InteractionDataStore:
         try:
             with self._connect() as conn:
                 row = conn.execute(
-                    "SELECT post_id, title, url, status, visibility, updated_at "
+                    "SELECT post_id, title, url, status, visibility, updated_at, gated "
                     "FROM writing_proof_posts WHERE post_id = ?",
                     (post_id,),
                 ).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            post = dict(row)
+            post["gated"] = bool(post["gated"])
+            return post
         except sqlite3.Error as e:
             logger.error(f"Failed to read writing proof post for post_id={post_id}: {e}")
             return None
 
     def mark_proof_post_deleted(self, post_id: str) -> None:
-        """Mark a post deleted in Ghost so its writing history is no longer served."""
+        """Mark a post deleted in Ghost so its writing history is no longer served.
+
+        Also records posts POSSE has no history for yet, so a save delivered
+        after the deletion can't start one.
+        """
         with self._connect() as conn:
             conn.execute(
-                "UPDATE writing_proof_posts SET status = 'deleted' WHERE post_id = ?",
+                """
+                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at)
+                VALUES (?, '', '', 'deleted', '', '')
+                ON CONFLICT(post_id) DO UPDATE SET status = 'deleted', title = '', url = ''
+                """,
                 (post_id,),
             )
 
@@ -726,13 +746,24 @@ class InteractionDataStore:
             )
 
     def get_proof_keys(self) -> Dict[str, bytes]:
-        """Return every known signing public key as ``{key_id: raw bytes}``."""
+        """Return every known signing public key as ``{key_id: raw bytes}``.
+
+        These come from the same database as the entries, so they say which
+        key an entry names, not whether to trust it. Rows that don't decode
+        are skipped.
+        """
         try:
             with self._connect() as conn:
                 rows = conn.execute(
                     "SELECT key_id, public_key FROM writing_proof_keys ORDER BY first_used, key_id"
                 ).fetchall()
-            return {row["key_id"]: bytes.fromhex(row["public_key"]) for row in rows}
         except sqlite3.Error as e:
             logger.error(f"Failed to read writing proof keys: {e}")
             return {}
+        keys: Dict[str, bytes] = {}
+        for row in rows:
+            try:
+                keys[row["key_id"]] = bytes.fromhex(row["public_key"])
+            except (TypeError, ValueError):
+                logger.error(f"Skipping unreadable writing proof key {row['key_id']!r}")
+        return keys

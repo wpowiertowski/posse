@@ -8,7 +8,7 @@ text:
       "format": "posse-proof-v1",
       "post_id": "<ghost post id>",
       "n": 1,                          # 1-based position in the chain
-      "key_id": "<16 hex>",            # which signing key signed this entry
+      "key_id": "<32 hex>",            # which signing key signed this entry
       "digest": "<sha256 hex>",        # salted content fingerprint, see fingerprint()
       "words": 0,                      # word count of the body
       "saved": "<ISO 8601>",           # Ghost's updated_at for this save
@@ -25,7 +25,9 @@ ensure_ascii=False)`` encoded as UTF-8, over every field except ``hash`` and
 Each entry also has a random ``salt`` that is stored but not signed. Only the
 latest entry's salt is ever published, so the latest digest can be checked
 against the live post while earlier, unpublished versions can't be confirmed
-by guessing their text.
+by guessing their text. Entries also keep, privately, a salted digest of the
+content they replaced (``replaced``), used to spot an older save that arrives
+late with the same timestamp.
 """
 
 from __future__ import annotations
@@ -55,6 +57,11 @@ FORMAT = "posse-proof-v1"
 GENESIS_PREVIOUS = "0" * 64
 GENERATED_KEY_FILENAME = "writing_proof_ed25519.pem"
 SALT_BYTES = 32
+KEY_ID_HEX_CHARS = 32  # 128 bits: long enough to pin a key by its id
+# Ghost wraps cards shown only to some visitors in these comments. The
+# anonymous Content API leaves such blocks out, so the live post can't be
+# compared with a save that contains one.
+GATED_BLOCK_MARKER = "<!--kg-gated-block:begin"
 
 SIGNED_FIELDS = ("format", "post_id", "n", "key_id", "digest", "words", "saved", "recorded", "previous")
 
@@ -145,8 +152,8 @@ def entry_hash(entry: Mapping[str, Any]) -> str:
 
 
 def key_id_for(public_key_bytes: bytes) -> str:
-    """Short, stable identifier of a public key: first 16 hex of its SHA-256."""
-    return hashlib.sha256(public_key_bytes).hexdigest()[:16]
+    """Stable identifier of a public key: first 32 hex (128 bits) of its SHA-256."""
+    return hashlib.sha256(public_key_bytes).hexdigest()[:KEY_ID_HEX_CHARS]
 
 
 def _b64url(data: bytes) -> str:
@@ -212,25 +219,43 @@ def load_signer(key_file: Optional[str], storage_path: str) -> ProofSigner:
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         )
-        # Write a complete file under a temporary name, then link it into
-        # place: the link fails if another process got there first, and no
-        # reader ever sees a half-written key.
-        fd, tmp_path = tempfile.mkstemp(dir=storage_path, prefix=".writing_proof_key.")
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(pem)
-            os.link(tmp_path, path)
-            logger.info("Generated a new writing proof signing key at %s", path)
-        except FileExistsError:
-            pass  # Another process created it first; load theirs below.
-        finally:
-            os.unlink(tmp_path)
+        _write_new_key(path, pem)
     return _load_key_file(path)
 
 
-def _parse_time(value: Optional[str]) -> Optional[datetime]:
-    if not value:
+def _write_new_key(path: str, pem: bytes) -> None:
+    """Create ``path`` (mode 0600) holding ``pem``, unless it already exists.
+
+    Writes a complete file under a temporary name, then links it into place:
+    the link fails if another process got there first, and no reader ever sees
+    a half-written key. Where the filesystem has no hard links, falls back to
+    an exclusive create.
+    """
+    directory = os.path.dirname(path)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".writing_proof_key.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(pem)
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            return  # Another process created it first; the caller loads theirs.
+        except OSError:
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return
+            with os.fdopen(fd, "wb") as f:
+                f.write(pem)
+        logger.info("Generated a new writing proof signing key at %s", path)
+    finally:
+        os.unlink(tmp_path)
+
+
+def parse_time(value: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO 8601 timestamp (naive means UTC), or None if it doesn't parse."""
+    if not isinstance(value, str) or not value:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -240,28 +265,55 @@ def _parse_time(value: Optional[str]) -> Optional[datetime]:
 
 
 def _is_older(value: Optional[str], than: Optional[str]) -> bool:
-    a, b = _parse_time(value), _parse_time(than)
+    a, b = parse_time(value), parse_time(than)
     return bool(a and b and a < b)
 
 
+def _replaced_text(post: Mapping[str, Any], previous: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Canonical content this save replaced, from the webhook's ``post.previous``.
+
+    Ghost's ``previous`` holds only the fields that changed, so unchanged ones
+    come from the current post. None when neither the title nor the HTML is in
+    it.
+    """
+    if not isinstance(previous, Mapping) or not ("title" in previous or "html" in previous):
+        return None
+    title = previous["title"] if "title" in previous else post.get("title")
+    html = previous["html"] if "html" in previous else post.get("html")
+    if not (title is None or isinstance(title, str)) or not (html is None or isinstance(html, str)):
+        return None
+    return canonical_content(title, html)["text"]
+
+
 def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
+                previous: Optional[Mapping[str, Any]] = None,
                 now: Optional[datetime] = None) -> Dict[str, Any]:
     """Record one Ghost save of ``post`` (the webhook's ``post.current``).
 
-    Returns ``{"recorded": bool, "reason": str, "n": int}``, where ``n`` is the
-    latest chain position for the post after this call (0 when it has none).
+    ``previous`` is the webhook's ``post.previous``, if any. Returns
+    ``{"recorded": bool, "reason": str, "n": int}``, where ``n`` is the latest
+    chain position for the post after this call (0 when it has none).
 
     - ``deleted``: the post was deleted in Ghost; nothing changes.
     - ``stale``: the save is older than the latest entry or the latest status
-      POSSE knows of (a webhook delivered late or retried); nothing changes.
+      POSSE knows of (a webhook delivered late or retried), or it has the
+      latest entry's timestamp and the content that entry replaced; nothing
+      changes.
     - ``unchanged``: the content matches the latest entry; only the post's
       status record is updated.
     - ``changed``: a new entry is appended.
+
+    The post's title and URL are kept only while it is published and public,
+    so nothing of a draft's text is stored.
     """
     post_id = post["id"]
     saved = post.get("updated_at") or ""
-    content = canonical_content(post.get("title"), post.get("html"))
+    html = post.get("html") or ""
+    content = canonical_content(post.get("title"), html)
     recorded = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    status = post.get("status") or ""
+    visibility = post.get("visibility") or ""
+    public = status == "published" and visibility == "public"
 
     with store.transaction():
         last = store.get_last_proof_entry(post_id)
@@ -271,20 +323,26 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
             return {"recorded": False, "reason": "deleted", "n": last_n}
         if (last and _is_older(saved, last["saved"])) or (known and _is_older(saved, known["updated_at"])):
             return {"recorded": False, "reason": "stale", "n": last_n}
+        if (last and last["replaced"] and last["replaced"] != last["digest"]
+                and parse_time(saved) == parse_time(last["saved"])
+                and salted_digest(last["salt"], content["text"]) == last["replaced"]):
+            return {"recorded": False, "reason": "stale", "n": last_n}
 
         store.put_proof_post({
             "post_id": post_id,
-            "title": post.get("title") or "",
-            "url": post.get("url") or "",
-            "status": post.get("status") or "",
-            "visibility": post.get("visibility") or "",
+            "title": (post.get("title") or "") if public else "",
+            "url": (post.get("url") or "") if public else "",
+            "status": status,
+            "visibility": visibility,
             "updated_at": saved,
+            "gated": GATED_BLOCK_MARKER in html,
         })
 
         if last and salted_digest(last["salt"], content["text"]) == last["digest"]:
             return {"recorded": False, "reason": "unchanged", "n": last_n}
 
         salt = secrets.token_hex(SALT_BYTES)
+        replaced_text = _replaced_text(post, previous)
         store.put_proof_key(signer.key_id, signer.public_key_bytes.hex())
         entry = signer.sign_entry({
             "format": FORMAT,
@@ -298,6 +356,7 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
             "previous": last["hash"] if last else GENESIS_PREVIOUS,
         })
         entry["salt"] = salt
+        entry["replaced"] = None if replaced_text is None else salted_digest(salt, replaced_text)
         store.insert_proof_entry(entry)
         return {"recorded": True, "reason": "changed", "n": entry["n"]}
 
@@ -305,18 +364,22 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
 def verify_entries(entries: List[Mapping[str, Any]], public_keys: Mapping[str, bytes]) -> List[str]:
     """Check a chain end to end. Returns a list of problems; empty means valid.
 
-    ``public_keys`` maps key ids to raw Ed25519 public keys. Checks that
-    positions run 1..N, each entry links to the previous hash, each hash
-    matches the entry's fields, and each signature verifies with the key the
-    entry names (whose id must match the key itself). It can't tell whether
-    entries were dropped from the end of the chain.
+    ``public_keys`` maps key ids to raw Ed25519 public keys: the keys the
+    caller trusts. Checks that positions run 1..N, each entry links to the
+    previous hash, each hash matches the entry's fields, and each signature
+    verifies with the key the entry names (whose id must match the key
+    itself). Keys no entry names are ignored. It can't tell whether entries
+    were dropped from the end of the chain.
     """
     problems: List[str] = []
     loaded: Dict[str, Ed25519PublicKey] = {}
-    for key_id, raw in public_keys.items():
-        if key_id_for(raw) == key_id:
+    for key_id in sorted({e.get("key_id") for e in entries if e.get("key_id") in public_keys}):
+        raw = public_keys[key_id]
+        try:
+            if key_id_for(raw) != key_id:
+                raise ValueError("id does not match the key")
             loaded[key_id] = Ed25519PublicKey.from_public_bytes(raw)
-        else:
+        except (TypeError, ValueError):
             problems.append(f"key {key_id}: id does not match the key")
 
     previous = GENESIS_PREVIOUS
@@ -337,7 +400,7 @@ def verify_entries(entries: List[Mapping[str, Any]], public_keys: Mapping[str, b
             problems.append(f"entry {index}: hash does not match its contents")
         key = loaded.get(entry.get("key_id"))
         if key is None:
-            problems.append(f"entry {index}: signing key {entry.get('key_id')!r} is unknown")
+            problems.append(f"entry {index}: signing key {entry.get('key_id')!r} is unknown or not trusted")
             continue
         try:
             key.verify(bytes.fromhex(entry.get("signature", "")), bytes.fromhex(expected_hash))

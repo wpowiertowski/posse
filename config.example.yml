@@ -209,9 +209,9 @@ webmention_receiver:
 # =============================================================================
 # Writing Proof
 # =============================================================================
-# Record a signed history of every save of every post: a fingerprint (SHA-256),
-# word count and time per change, hash-linked and Ed25519-signed. No text is
-# stored. In Ghost, add "Post created" and "Post updated" webhooks pointing at
+# Record a signed history of every save of every post: a salted fingerprint
+# (SHA-256), word count and time per change, hash-linked and Ed25519-signed. No
+# draft text is stored; titles and URLs are kept once a post is public. In Ghost, add "Post created" and "Post updated" webhooks pointing at
 # POST /webhook/ghost/post-saved. Requires security.ghost_webhook_secret.
 # See docs/WRITING_PROOF.md.
 writing_proof:
@@ -220,3 +220,8 @@ writing_proof:
   # <interactions.cache_directory>/writing_proof_ed25519.pem. Back it up with
   # the database: losing it means later entries are signed by a new key.
   # signing_key_file: "/run/secrets/writing_proof_signing_key"
+  # Histories verify against the current key only. After replacing the key,
+  # list the old key's id here (POSSE logs it at startup) so histories it
+  # signed still verify.
+  # trusted_key_ids:
+  #   - "0123456789abcdef0123456789abcdef"

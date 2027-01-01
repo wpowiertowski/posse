@@ -803,6 +803,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
     proof_config = config.get("writing_proof", {})
     app.config["WRITING_PROOF_SIGNER"] = None
+    app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset()
     if proof_config.get("enabled", False):
         from writing_proof import load_signer
         try:
@@ -814,6 +815,20 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             logger.error(f"Writing proof disabled: could not load the signing key: {e}")
         else:
             app.config["WRITING_PROOF_SIGNER"] = signer
+            # Histories verify only against the current key and the retired
+            # keys listed here. The key table in the database records which
+            # key signed what, but can't vouch for itself.
+            retired = proof_config.get("trusted_key_ids") or []
+            if not isinstance(retired, list):
+                retired = []
+                logger.error("writing_proof.trusted_key_ids must be a list of key ids; ignoring it")
+            trusted = {signer.key_id}
+            for key_id in retired:
+                if isinstance(key_id, str) and re.fullmatch(r"[0-9a-f]{32}", key_id.strip().lower()):
+                    trusted.add(key_id.strip().lower())
+                else:
+                    logger.error(f"Ignoring invalid writing_proof.trusted_key_ids entry: {key_id!r}")
+            app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset(trusted)
             logger.info(f"Writing proof enabled (signing key {signer.key_id})")
             if not ghost_webhook_secret:
                 logger.warning(
@@ -1065,6 +1080,9 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         for field in ("status", "visibility", "updated_at"):
             if not isinstance(post_data.get(field), str) or not post_data[field]:
                 return jsonify({"status": "error", "message": f"Missing {field}"}), 400
+        from writing_proof import parse_time
+        if parse_time(post_data["updated_at"]) is None:
+            return jsonify({"status": "error", "message": "Invalid updated_at"}), 400
         for field in ("title", "html", "url"):
             if post_data.get(field) is not None and not isinstance(post_data[field], str):
                 return jsonify({"status": "error", "message": f"Invalid {field}"}), 400
@@ -1074,7 +1092,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             from writing_proof import record_save
 
             store = InteractionDataStore(current_app.config.get("INTERACTIONS_STORAGE_PATH", "./data"))
-            result = record_save(store, signer, post_data)
+            result = record_save(store, signer, post_data, previous=post.get("previous"))
         except Exception:
             logger.error(f"Failed to record writing proof for post {post_id}", exc_info=True)
             return jsonify({"status": "error", "message": "Internal server error"}), 500

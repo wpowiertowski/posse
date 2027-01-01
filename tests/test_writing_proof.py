@@ -149,8 +149,10 @@ class TestRecordSave:
         assert verify_entries(entries, _keys(signer)) == []
 
     def test_out_of_order_save_is_ignored(self, store, signer):
-        record_save(store, signer, _post("<p>new</p>", title="New", updated_at="2027-01-01T10:05:00.000Z"))
-        result = record_save(store, signer, _post("<p>old</p>", title="Old", updated_at="2027-01-01T10:00:00.000Z"))
+        record_save(store, signer, _post("<p>new</p>", title="New", updated_at="2027-01-01T10:05:00.000Z",
+                                         status="published"))
+        result = record_save(store, signer, _post("<p>old</p>", title="Old", updated_at="2027-01-01T10:00:00.000Z",
+                                                  status="published"))
         assert result == {"recorded": False, "reason": "stale", "n": 1}
         assert len(store.get_proof_entries(POST_ID)) == 1
         assert store.get_proof_post(POST_ID)["title"] == "New"
@@ -181,6 +183,46 @@ class TestRecordSave:
         assert [e["key_id"] for e in entries] == [signer.key_id, other.key_id]
         assert store.get_proof_keys() == _keys(signer, other)
         assert verify_entries(entries, store.get_proof_keys()) == []
+
+    def test_same_second_late_save_of_replaced_content_is_stale(self, store, signer):
+        # Two saves in one second, delivered newest first: the older one is
+        # the content the newer one replaced.
+        t = "2027-01-01T10:00:05.000Z"
+        record_save(store, signer, _post("<p>one two</p>", updated_at=t), previous={"html": "<p>one</p>"})
+        result = record_save(store, signer, _post("<p>one</p>", updated_at=t), previous={"html": ""})
+        assert result == {"recorded": False, "reason": "stale", "n": 1}
+
+    def test_same_second_save_without_previous_is_recorded(self, store, signer):
+        t = "2027-01-01T10:00:05.000Z"
+        record_save(store, signer, _post("<p>one</p>", updated_at=t))
+        assert record_save(store, signer, _post("<p>one two</p>", updated_at=t))["reason"] == "changed"
+
+    def test_replaced_digest_uses_current_fields_missing_from_previous(self, store, signer):
+        record_save(store, signer, _post("<p>new</p>", title="T"), previous={"html": "<p>old</p>"})
+        [entry] = store.get_proof_entries(POST_ID)
+        assert entry["replaced"] == salted_digest(entry["salt"], "T\n\nold")
+
+    def test_delete_before_any_record_blocks_later_saves(self, store, signer):
+        store.mark_proof_post_deleted(POST_ID)
+        result = record_save(store, signer, _post(status="published"))
+        assert result == {"recorded": False, "reason": "deleted", "n": 0}
+        assert store.get_proof_entries(POST_ID) == []
+
+    def test_draft_title_and_url_are_not_stored(self, store, signer):
+        record_save(store, signer, _post(title="Secret draft title"))
+        post = store.get_proof_post(POST_ID)
+        assert post["title"] == "" and post["url"] == ""
+        record_save(store, signer, _post(title="Public title", updated_at="2027-01-01T10:01:00.000Z",
+                                         status="published"))
+        post = store.get_proof_post(POST_ID)
+        assert post["title"] == "Public title" and post["url"].startswith("https://")
+
+    def test_gated_content_is_flagged(self, store, signer):
+        record_save(store, signer, _post('<p>a</p><!--kg-gated-block:begin nonMember:false-->'
+                                         '<p>b</p><!--kg-gated-block:end-->'))
+        assert store.get_proof_post(POST_ID)["gated"] is True
+        record_save(store, signer, _post("<p>a</p>", updated_at="2027-01-01T10:01:00.000Z"))
+        assert store.get_proof_post(POST_ID)["gated"] is False
 
     def test_recorded_time_uses_utc(self, store, signer):
         now = datetime(2027, 1, 1, 12, 30, 0, 123000, tzinfo=timezone.utc)
@@ -217,6 +259,17 @@ class TestVerifyEntries:
         other = ProofSigner(Ed25519PrivateKey.generate())
         problems = verify_entries(chain, _keys(other))
         assert len([p for p in problems if "is unknown" in p]) == 3
+
+    def test_unused_bad_key_is_ignored(self, chain, signer):
+        other = ProofSigner(Ed25519PrivateKey.generate())
+        keys = {**_keys(signer), other.key_id: b"not a key"}
+        assert verify_entries(chain, keys) == []
+
+    def test_unreadable_key_row_is_skipped(self, store, signer, chain):
+        import sqlite3
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute("INSERT INTO writing_proof_keys (key_id, public_key) VALUES ('bad', 'zz')")
+        assert store.get_proof_keys() == _keys(signer)
 
     def test_key_under_wrong_id_fails(self, chain, signer):
         other = ProofSigner(Ed25519PrivateKey.generate())
@@ -262,6 +315,15 @@ class TestLoadSigner:
         with pytest.raises(ValueError):
             load_signer(str(path), str(tmp_path))
 
+    def test_generation_without_hard_links(self, tmp_path, monkeypatch):
+        def no_links(src, dst):
+            raise PermissionError("hard links not supported")
+        monkeypatch.setattr(os, "link", no_links)
+        first = load_signer(None, str(tmp_path))
+        assert stat.S_IMODE(os.stat(tmp_path / GENERATED_KEY_FILENAME).st_mode) == 0o600
+        assert sorted(p.name for p in tmp_path.iterdir()) == [GENERATED_KEY_FILENAME]
+        assert load_signer(None, str(tmp_path)).key_id == first.key_id
+
     def test_generation_leaves_no_temporary_files(self, tmp_path):
         load_signer(None, str(tmp_path))
         assert sorted(p.name for p in tmp_path.iterdir()) == [GENERATED_KEY_FILENAME]
@@ -273,17 +335,20 @@ class TestLoadSigner:
     def test_public_jwk(self, signer):
         jwk = signer.public_jwk
         assert jwk["kty"] == "OKP" and jwk["crv"] == "Ed25519"
-        assert jwk["kid"] == signer.key_id and len(signer.key_id) == 16
+        assert jwk["kid"] == signer.key_id and len(signer.key_id) == 32
 
 
 # ---------------------------------------------------------------------------
 # Webhook endpoint
 # ---------------------------------------------------------------------------
 
-def _app(tmp_path, enabled=True, secret=SECRET):
+def _app(tmp_path, enabled=True, secret=SECRET, trusted_key_ids=None):
+    proof = {"enabled": enabled}
+    if trusted_key_ids is not None:
+        proof["trusted_key_ids"] = trusted_key_ids
     config = {
         "interactions": {"cache_directory": str(tmp_path)},
-        "writing_proof": {"enabled": enabled},
+        "writing_proof": proof,
         "security": {"ghost_webhook_secret": secret} if secret else {},
     }
     app = create_app(Queue(), config=config)
@@ -349,7 +414,21 @@ class TestPostSavedWebhook:
             resp = _signed_post(client, {"post": {"current": _post()}}, secret="wrong")
         assert resp.status_code == 401
 
+    def test_passes_previous_to_the_record(self, tmp_path):
+        t = "2027-01-01T10:00:05.000Z"
+        with _app(tmp_path).test_client() as client:
+            _signed_post(client, {"post": {"current": _post("<p>one two</p>", updated_at=t),
+                                           "previous": {"html": "<p>one</p>"}}})
+            late = _signed_post(client, {"post": {"current": _post("<p>one</p>", updated_at=t), "previous": {}}})
+        assert late.get_json()["reason"] == "stale"
+
+    def test_trusted_key_ids(self, tmp_path):
+        retired = "0123456789abcdef0123456789abcdef"
+        app = _app(tmp_path, trusted_key_ids=[retired.upper(), "short", 5])
+        assert app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] == {retired, app.config["WRITING_PROOF_SIGNER"].key_id}
+
     @pytest.mark.parametrize("payload", [
+        {"post": {"current": {**_post(), "updated_at": "yesterday"}}},
         {"post": {"current": {"id": POST_ID}}},
         {"post": "not an object"},
         [],

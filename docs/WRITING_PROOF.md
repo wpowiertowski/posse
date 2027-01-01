@@ -3,7 +3,8 @@
 POSSE can keep a signed history of how each post was written: one entry per
 Ghost save that changed the post, from the first draft to the latest edit.
 Each entry holds a **salted fingerprint** of the content, the word count and
-the time. It never holds the text.
+the time. It never holds the text, and a post's title and URL are kept only
+once it is published and public.
 
 The entries form a hash chain, and each one is signed with an Ed25519 key
 that POSSE holds.
@@ -23,14 +24,19 @@ Read this before relying on a history.
   evidence that stands apart from POSSE.
 - **What it catches:** accidental corruption, and edits to the database by
   someone who doesn't have the signing key. Changing, inserting or
-  reordering an entry breaks a hash or a signature.
+  reordering an entry breaks a hash or a signature. POSSE checks histories
+  only against keys it trusts from its configuration (the current key and
+  `trusted_key_ids`), not against the key table in the database, so a key
+  added to the database doesn't pass POSSE's check. Readers' browsers check
+  against the keys POSSE publishes, so they catch it only with a key pin.
 - **What it doesn't catch:** entries dropped from the **end** of a chain. The
   chain has no outside anchor, so a shortened chain still verifies.
 - **Keys change.** Each entry names the key that signed it (`key_id`), and
-  POSSE keeps every public key it has used, so old histories stay
-  verifiable after a key is replaced. A key list published by POSSE says
-  nothing about who holds those keys: pin the key ids you expect to notice a
-  key you didn't put there.
+  POSSE keeps every public key it has used. After replacing a key, list the
+  old key's id in `writing_proof.trusted_key_ids` so the histories it signed
+  still verify. A key list published by POSSE says nothing about who holds
+  those keys: pin the key ids you expect to notice a key you didn't put
+  there.
 - **Drafts stay private, mostly.** Fingerprints are salted with a random
   value per entry, and only the latest entry's salt is ever published, so no
   one can confirm a guess at an earlier draft. The word counts and save times
@@ -48,6 +54,15 @@ Read this before relying on a history.
    writing_proof:
      enabled: true
      # signing_key_file: "/run/secrets/writing_proof_signing_key"
+   ```
+
+   To replace the key, keep the old key's id (POSSE logs it at startup as
+   `Writing proof enabled (signing key …)`) and list it:
+
+   ```yaml
+   writing_proof:
+     trusted_key_ids:
+       - "0123456789abcdef0123456789abcdef"
    ```
 
    Without `signing_key_file`, POSSE generates a key on first start at
@@ -81,12 +96,17 @@ For each save, POSSE compares the content with the post's latest entry:
 
 - **Content changed:** a new entry is appended.
 - **Content unchanged** (for example, only tags or the status changed): no
-  entry. POSSE still updates its record of the post's title, URL, status and
-  visibility.
+  entry. POSSE still updates its record of the post's status and visibility,
+  and, while it is published and public, its title and URL.
 - **Older than what POSSE already has** (a webhook delivered late or
-  retried): ignored, status included.
+  retried): ignored, status included. Ghost's timestamps have whole-second
+  precision, so for two saves in the same second POSSE also uses the
+  webhook's `post.previous`: a save with the latest entry's timestamp and the
+  content that entry replaced is ignored. Without `post.previous` the order
+  they arrive in wins.
 - **Post deleted in Ghost:** later saves are ignored and the history is no
-  longer served. The entries are kept.
+  longer served, even if POSSE had no history for the post yet. The entries
+  are kept.
 
 ### Fingerprint
 
@@ -115,7 +135,7 @@ latest entry.
   "format": "posse-proof-v1",
   "post_id": "695c4286fc6853000152b1fc",
   "n": 2,
-  "key_id": "3f1c2a9b8d7e6f50",
+  "key_id": "3f1c2a9b8d7e6f50a1b2c3d4e5f60718",
   "digest": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "words": 412,
   "saved": "2027-01-01T10:01:00.000Z",
@@ -127,8 +147,8 @@ latest entry.
 ```
 
 - `n` runs from 1 with no gaps.
-- `key_id` is the first 16 hex characters of the SHA-256 of the signing
-  key's 32 raw public key bytes.
+- `key_id` is the first 32 hex characters (128 bits) of the SHA-256 of the
+  signing key's 32 raw public key bytes.
 - `saved` is Ghost's `updated_at` for the save, and `recorded` is when POSSE
   received it, in UTC.
 - `previous` is the `hash` of entry `n-1`, or 64 zeros for `n = 1`.
@@ -137,7 +157,8 @@ latest entry.
   means `json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
   encoded as UTF-8.
 - `signature` is the Ed25519 signature of the 32 raw bytes of `hash`, in hex.
-- The salt is stored with the entry but is not signed.
+- The salt is stored with the entry but is not signed. So is a salted digest
+  of the content the entry replaced, which is never published.
 
 ### Verifying a chain
 
@@ -146,7 +167,7 @@ For each entry, in order:
 1. `n` equals its 1-based position.
 2. `previous` equals the previous entry's `hash`, or 64 zeros for the first.
 3. Recomputing `hash` from the fields gives the stored `hash`.
-4. The key named by `key_id` is known, its id matches the key, and
+4. The key named by `key_id` is one you trust, its id matches the key, and
    `signature` verifies against the `hash` bytes with it.
 
 `writing_proof.verify_entries()` implements exactly these checks. As noted
