@@ -37,6 +37,7 @@ The app mounts the local directory into the container, so code changes are refle
 - `src/interactions/interaction_sync.py` — Periodic Mastodon/Bluesky interaction sync, new-reply detection
 - `src/interactions/storage.py` — SQLite persistence (interactions, webmentions, replies)
 - `src/notifications/pushover.py` — Pushover notification client
+- `src/writing_proof/proof.py` — Signed writing history: content fingerprints, Ed25519 hash chain, verification
 - `widget/social-interactions.hbs` — Ghost theme partial (copied to the Ghost theme on deploy)
 
 ## Code Modification Protocol

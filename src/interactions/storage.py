@@ -197,6 +197,54 @@ class InteractionDataStore:
                     "CREATE INDEX IF NOT EXISTS idx_received_wm_status "
                     "ON received_webmentions(status)"
                 )
+                # Writing proof: one signed, hash-linked fingerprint per content
+                # change (see writing_proof.proof), plus the post's latest
+                # status so proofs are only served for public posts.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS writing_proof_entries (
+                        post_id TEXT NOT NULL,
+                        n INTEGER NOT NULL,
+                        format TEXT NOT NULL,
+                        key_id TEXT NOT NULL,
+                        digest TEXT NOT NULL,
+                        words INTEGER NOT NULL,
+                        saved TEXT NOT NULL,
+                        recorded TEXT NOT NULL,
+                        previous TEXT NOT NULL,
+                        hash TEXT NOT NULL,
+                        signature TEXT NOT NULL,
+                        salt TEXT NOT NULL,
+                        replaced TEXT,
+                        PRIMARY KEY (post_id, n)
+                    )
+                    """
+                )
+                # Every public key that has signed an entry, so histories
+                # stay verifiable after the signing key changes.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS writing_proof_keys (
+                        key_id TEXT PRIMARY KEY,
+                        public_key TEXT NOT NULL,
+                        first_used TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS writing_proof_posts (
+                        post_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        url TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        visibility TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        gated INTEGER NOT NULL DEFAULT 0,
+                        deleted_at TEXT
+                    )
+                    """
+                )
         except sqlite3.Error as e:
             logger.error(f"Failed to initialize interactions database {self.db_path}: {e}")
 
@@ -579,3 +627,155 @@ class InteractionDataStore:
         except sqlite3.Error as e:
             logger.error(f"Failed to delete received webmention: source={source}, target={target}: {e}")
             return False
+
+    # ------------------------------------------------------------------
+    # Writing proof
+    # ------------------------------------------------------------------
+
+    _PROOF_ENTRY_COLUMNS = (
+        "post_id", "n", "format", "key_id", "digest", "words", "saved",
+        "recorded", "previous", "hash", "signature", "salt", "replaced",
+    )
+
+    def _put_proof_post(self, conn: sqlite3.Connection, post: Dict[str, Any]) -> None:
+        conn.execute(
+            """
+            INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at, gated)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(post_id) DO UPDATE SET
+                title = excluded.title,
+                url = excluded.url,
+                status = excluded.status,
+                visibility = excluded.visibility,
+                updated_at = excluded.updated_at,
+                gated = excluded.gated
+            """,
+            (
+                post["post_id"], post["title"], post["url"][:self._MAX_URL_LENGTH],
+                post["status"], post["visibility"], post["updated_at"],
+                1 if post.get("gated") else 0,
+            ),
+        )
+
+    def put_proof_post(self, post: Dict[str, Any]) -> None:
+        """Upsert the latest known title, URL, status and visibility of a post.
+
+        ``gated`` records whether the latest save holds content shown only to
+        some visitors.
+        """
+        with self._connect() as conn:
+            self._put_proof_post(conn, post)
+
+    def record_proof_version(self, post: Dict[str, Any], key_id: str, public_key_hex: str,
+                             entry: Dict[str, Any]) -> None:
+        """Store a post's status record, its signing key and a new signed entry.
+
+        All three are written in one SQLite transaction, so the status can't
+        move ahead of the entry it describes. Raises sqlite3.Error on failure:
+        a silently dropped entry would break the chain, so the caller must see
+        it.
+        """
+        columns = ", ".join(self._PROOF_ENTRY_COLUMNS)
+        placeholders = ", ".join("?" for _ in self._PROOF_ENTRY_COLUMNS)
+        with self._connect() as conn:
+            self._put_proof_post(conn, post)
+            conn.execute(
+                "INSERT OR IGNORE INTO writing_proof_keys (key_id, public_key) VALUES (?, ?)",
+                (key_id, public_key_hex),
+            )
+            conn.execute(
+                f"INSERT INTO writing_proof_entries ({columns}) VALUES ({placeholders})",
+                tuple(entry[c] for c in self._PROOF_ENTRY_COLUMNS),
+            )
+
+    def get_proof_entries(self, post_id: str) -> list[Dict[str, Any]]:
+        """Return a post's writing proof entries in chain order."""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT {', '.join(self._PROOF_ENTRY_COLUMNS)} FROM writing_proof_entries "
+                    "WHERE post_id = ? ORDER BY n",
+                    (post_id,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error as e:
+            logger.error(f"Failed to read writing proof entries for post_id={post_id}: {e}")
+            return []
+
+    def get_last_proof_entry(self, post_id: str) -> Optional[Dict[str, Any]]:
+        """Return the latest writing proof entry for a post, or None.
+
+        Raises sqlite3.Error on failure, so a read error can't restart the chain.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT {', '.join(self._PROOF_ENTRY_COLUMNS)} FROM writing_proof_entries "
+                "WHERE post_id = ? ORDER BY n DESC LIMIT 1",
+                (post_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_proof_post(self, post_id: str, raise_errors: bool = False) -> Optional[Dict[str, Any]]:
+        """Return the stored status record for a post with a writing proof, or None.
+
+        With ``raise_errors``, a read error raises sqlite3.Error instead of
+        looking like a missing record, so recording can't skip its checks.
+        """
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT post_id, title, url, status, visibility, updated_at, gated, deleted_at "
+                    "FROM writing_proof_posts WHERE post_id = ?",
+                    (post_id,),
+                ).fetchone()
+        except sqlite3.Error as e:
+            if raise_errors:
+                raise
+            logger.error(f"Failed to read writing proof post for post_id={post_id}: {e}")
+            return None
+        if not row:
+            return None
+        post = dict(row)
+        post["gated"] = bool(post["gated"])
+        return post
+
+    def mark_proof_post_deleted(self, post_id: str, deleted_at: str) -> None:
+        """Mark a post deleted in Ghost so its writing history is no longer served.
+
+        ``deleted_at`` is when POSSE learned of the deletion (ISO 8601, UTC).
+        Also records posts POSSE has no history for yet, so a save delivered
+        after the deletion can't start one.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO writing_proof_posts (post_id, title, url, status, visibility, updated_at, deleted_at)
+                VALUES (?, '', '', 'deleted', '', '', ?)
+                ON CONFLICT(post_id) DO UPDATE SET
+                    status = 'deleted', title = '', url = '', deleted_at = excluded.deleted_at
+                """,
+                (post_id, deleted_at),
+            )
+
+    def get_proof_keys(self) -> Dict[str, bytes]:
+        """Return every known signing public key as ``{key_id: raw bytes}``.
+
+        These come from the same database as the entries, so they say which
+        key an entry names, not whether to trust it. Rows that don't decode
+        are skipped.
+        """
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT key_id, public_key FROM writing_proof_keys ORDER BY first_used, key_id"
+                ).fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to read writing proof keys: {e}")
+            return {}
+        keys: Dict[str, bytes] = {}
+        for row in rows:
+            try:
+                keys[row["key_id"]] = bytes.fromhex(row["public_key"])
+            except (TypeError, ValueError):
+                logger.error(f"Skipping unreadable writing proof key {row['key_id']!r}")
+        return keys
