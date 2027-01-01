@@ -177,6 +177,54 @@ it and check it with the steps below. It is sent with
 POSSE before reusing it and stop serving it as soon as the post is deleted
 or unpublished.
 
+## In the Ghost widget
+
+`widget/social-interactions.hbs` shows a **Writing history** box under the
+social engagement box when `posse_api_url` is set and POSSE has a history
+for the post. POSSE's URL is derived from `posse_api_url` by dropping
+`/api/interactions` (and any query string). If the setting doesn't end in
+`/api/interactions`, the box stays hidden and the browser console says why. The box stays hidden for posts without one.
+
+- **Collapsed:** a badge, the number of signed versions, the word count, and
+  when the post was first and last saved. The badge reads **✓ Verified**,
+  **⚠ Edited since last record** (`live_match` is false) or
+  **✗ Not verified**.
+- **Expanded:** the widget downloads the signed log and re-checks it in the
+  reader's browser with Web Crypto: that the log is for this post and
+  matches the summary (number of versions, latest word count), that every
+  key's id matches the key, and every link, hash and Ed25519 signature. If
+  any check fails, the badge changes to **✗ Not verified**. If the log and
+  the summary disagree, because the author saved after the page loaded, the
+  widget fetches both again, bypassing the browser cache, before judging. If
+  that fails or they still disagree, the box says the history couldn't be
+  loaded rather than calling it unverified. Browsers without
+  Ed25519 support fall back to POSSE's own check, and the box says so. Below
+  that, a table lists each version (newest first) with its save time, word
+  count and the change from the previous version, plus a link to download
+  the record.
+
+The browser check confirms that the log is intact and signed by the keys it
+names. The badge also stays **✗ Not verified** when POSSE's own check fails,
+for example because a key isn't in `trusted_key_ids`, and the box says so. Those keys come from POSSE, so on its own it can't show that POSSE
+is honest (see [above](#what-the-signatures-do-and-dont-guarantee)).
+
+### Pinning the signing key
+
+To have the widget reject a history signed by any key you don't know, add a
+`posse_proof_key_id` custom setting to the theme's `package.json` and set it
+to your key id (comma-separate several, for example after replacing a key):
+
+```json
+"posse_proof_key_id": { "type": "text", "default": "" }
+```
+
+POSSE logs the key id at startup (`Writing proof enabled (signing key …)`).
+With a pin set, the badge reads **✗ Not verified** if the summary or any
+entry names another key. The pin lives in the Ghost theme, so it catches a
+key swapped on the POSSE server, not a compromised Ghost.
+
+Copy the updated partial into the Ghost theme to deploy it.
+
 ## What is recorded
 
 For each save, POSSE compares the content with the post's latest entry:

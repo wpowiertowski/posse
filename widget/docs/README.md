@@ -25,6 +25,7 @@ The widget displays:
    - `webmention_api_url` (optional): URL of the POSSE self-hosted webmentions API (`/api/webmentions`); if set, merged with webmention.io results
    - `webmention_reply_url` (optional): URL of the webmention reply form (e.g. your POSSE `/webmention` endpoint); if omitted the "Send a Webmention" button is hidden
    - `bubbles_town_enabled` (boolean, optional): Show bubbles.town vote count in the engagement box
+   - `posse_proof_key_id` (optional): Comma-separated writing proof key ids to pin; the writing history shows "Not verified" if any entry is signed by another key (see `docs/WRITING_PROOF.md`)
 
 3. The widget uses Handlebars variables:
    - `{{id}}` - Ghost post ID
@@ -34,6 +35,7 @@ The widget displays:
    - `{{@custom.webmention_api_url}}` - POSSE webmentions API URL
    - `{{@custom.webmention_reply_url}}` - Webmention reply form URL
    - `{{@custom.bubbles_town_enabled}}` - bubbles.town opt-in flag
+   - `{{@custom.posse_proof_key_id}}` - Pinned writing proof key ids
 
 4. Include in your `post.hbs`:
    ```handlebars
