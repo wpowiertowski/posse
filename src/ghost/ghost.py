@@ -823,11 +823,16 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
                 retired = []
                 logger.error("writing_proof.trusted_key_ids must be a list of key ids; ignoring it")
             trusted = {signer.key_id}
-            for key_id in retired:
+            for position, key_id in enumerate(retired, start=1):
                 if isinstance(key_id, str) and re.fullmatch(r"[0-9a-f]{32}", key_id.strip().lower()):
                     trusted.add(key_id.strip().lower())
                 else:
-                    logger.error(f"Ignoring invalid writing_proof.trusted_key_ids entry: {key_id!r}")
+                    # Not the value: a private key pasted here by mistake
+                    # must not end up in the logs.
+                    logger.error(
+                        f"Ignoring writing_proof.trusted_key_ids entry {position}: "
+                        "expected a 32-character hex key id"
+                    )
             app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset(trusted)
             logger.info(f"Writing proof enabled (signing key {signer.key_id})")
             if not ghost_webhook_secret:

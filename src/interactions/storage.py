@@ -703,8 +703,12 @@ class InteractionDataStore:
                 ),
             )
 
-    def get_proof_post(self, post_id: str) -> Optional[Dict[str, Any]]:
-        """Return the stored status record for a post with a writing proof, or None."""
+    def get_proof_post(self, post_id: str, raise_errors: bool = False) -> Optional[Dict[str, Any]]:
+        """Return the stored status record for a post with a writing proof, or None.
+
+        With ``raise_errors``, a read error raises sqlite3.Error instead of
+        looking like a missing record, so recording can't skip its checks.
+        """
         try:
             with self._connect() as conn:
                 row = conn.execute(
@@ -712,14 +716,16 @@ class InteractionDataStore:
                     "FROM writing_proof_posts WHERE post_id = ?",
                     (post_id,),
                 ).fetchone()
-            if not row:
-                return None
-            post = dict(row)
-            post["gated"] = bool(post["gated"])
-            return post
         except sqlite3.Error as e:
+            if raise_errors:
+                raise
             logger.error(f"Failed to read writing proof post for post_id={post_id}: {e}")
             return None
+        if not row:
+            return None
+        post = dict(row)
+        post["gated"] = bool(post["gated"])
+        return post
 
     def mark_proof_post_deleted(self, post_id: str) -> None:
         """Mark a post deleted in Ghost so its writing history is no longer served.

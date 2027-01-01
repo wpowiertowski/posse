@@ -297,8 +297,8 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
     - ``deleted``: the post was deleted in Ghost; nothing changes.
     - ``stale``: the save is older than the latest entry or the latest status
       POSSE knows of (a webhook delivered late or retried), or it has the
-      latest entry's timestamp and the content that entry replaced; nothing
-      changes.
+      latest entry's timestamp and the content that entry replaced, without
+      replacing that entry's content itself; nothing changes.
     - ``unchanged``: the content matches the latest entry; only the post's
       status record is updated.
     - ``changed``: a new entry is appended.
@@ -318,14 +318,20 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
     with store.transaction():
         last = store.get_last_proof_entry(post_id)
         last_n = last["n"] if last else 0
-        known = store.get_proof_post(post_id)
+        known = store.get_proof_post(post_id, raise_errors=True)
         if known and known["status"] == "deleted":
             return {"recorded": False, "reason": "deleted", "n": last_n}
         if (last and _is_older(saved, last["saved"])) or (known and _is_older(saved, known["updated_at"])):
             return {"recorded": False, "reason": "stale", "n": last_n}
+        replaced_text = _replaced_text(post, previous)
         if (last and last["replaced"] and last["replaced"] != last["digest"]
                 and parse_time(saved) == parse_time(last["saved"])
-                and salted_digest(last["salt"], content["text"]) == last["replaced"]):
+                and salted_digest(last["salt"], content["text"]) == last["replaced"]
+                and not (replaced_text is not None
+                         and salted_digest(last["salt"], replaced_text) == last["digest"])):
+            # Same second, and this is the content the latest entry replaced,
+            # and it doesn't itself replace the latest entry (which would make
+            # it a genuine revert): an older save arriving late.
             return {"recorded": False, "reason": "stale", "n": last_n}
 
         store.put_proof_post({
@@ -342,7 +348,6 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
             return {"recorded": False, "reason": "unchanged", "n": last_n}
 
         salt = secrets.token_hex(SALT_BYTES)
-        replaced_text = _replaced_text(post, previous)
         store.put_proof_key(signer.key_id, signer.public_key_bytes.hex())
         entry = signer.sign_entry({
             "format": FORMAT,

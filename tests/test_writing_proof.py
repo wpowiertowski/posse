@@ -192,6 +192,33 @@ class TestRecordSave:
         result = record_save(store, signer, _post("<p>one</p>", updated_at=t), previous={"html": ""})
         assert result == {"recorded": False, "reason": "stale", "n": 1}
 
+    def test_same_second_revert_is_recorded(self, store, signer):
+        # X, then Y, then X again within one second, delivered in order.
+        t = "2027-01-01T10:00:05.000Z"
+        record_save(store, signer, _post("<p>x</p>", updated_at=t), previous={"html": ""})
+        record_save(store, signer, _post("<p>y</p>", updated_at=t), previous={"html": "<p>x</p>"})
+        result = record_save(store, signer, _post("<p>x</p>", updated_at=t), previous={"html": "<p>y</p>"})
+        assert result == {"recorded": True, "reason": "changed", "n": 3}
+
+    def test_read_error_fails_instead_of_skipping_checks(self, store, signer, monkeypatch):
+        import sqlite3
+        record_save(store, signer, _post(status="published"))
+        store.mark_proof_post_deleted(POST_ID)
+        real = store._connect
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 2:  # the status-record read inside record_save
+                raise sqlite3.OperationalError("database is locked")
+            return real()
+        monkeypatch.setattr(store, "_connect", flaky)
+        with pytest.raises(sqlite3.Error):
+            record_save(store, signer, _post("<p>new</p>", updated_at="2027-01-01T11:00:00.000Z",
+                                             status="published"))
+        monkeypatch.setattr(store, "_connect", real)
+        assert store.get_proof_post(POST_ID)["status"] == "deleted"
+
     def test_same_second_save_without_previous_is_recorded(self, store, signer):
         t = "2027-01-01T10:00:05.000Z"
         record_save(store, signer, _post("<p>one</p>", updated_at=t))
@@ -426,6 +453,13 @@ class TestPostSavedWebhook:
         retired = "0123456789abcdef0123456789abcdef"
         app = _app(tmp_path, trusted_key_ids=[retired.upper(), "short", 5])
         assert app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] == {retired, app.config["WRITING_PROOF_SIGNER"].key_id}
+
+    def test_invalid_trusted_key_id_is_not_logged(self, tmp_path, caplog):
+        pasted = "-----BEGIN PRIVATE KEY-----MC4CAQAwBQYDK2VwBCIEI"
+        with caplog.at_level("ERROR"):
+            _app(tmp_path, trusted_key_ids=[pasted])
+        assert "trusted_key_ids entry 1" in caplog.text
+        assert pasted not in caplog.text
 
     @pytest.mark.parametrize("payload", [
         {"post": {"current": {**_post(), "updated_at": "yesterday"}}},
