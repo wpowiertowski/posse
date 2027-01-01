@@ -25,6 +25,9 @@ This guide covers setup and day-to-day use. For the exact formats,
 guarantees and verification rules, see the
 [Writing Proof reference](WRITING_PROOF.md).
 
+Writing proof is inspired by Mat Duggan's
+[provenance-worker](https://gitlab.com/matdevdug/minimal-ghost-theme/-/tree/main/provenance-worker).
+
 ## 1. Prerequisites
 
 - **Ghost webhook secret (required).** POSSE refuses to record saves without
