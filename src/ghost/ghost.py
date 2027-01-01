@@ -804,10 +804,10 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     proof_config = config.get("writing_proof") or {}
     app.config["WRITING_PROOF_SIGNER"] = None
     app.config["WRITING_PROOF_TRUSTED_KEY_IDS"] = frozenset()
-    # post_id -> (expires_at, canonical text or None) of the live post, so
+    # post_id -> (expires_at, (state, canonical text)) of the live post, so
     # widget views don't each call the Ghost Content API. A recorded save
     # drops the post's entry.
-    live_text_cache: "OrderedDict[str, tuple[float, Optional[str]]]" = OrderedDict()
+    live_text_cache: "OrderedDict[str, tuple[float, tuple[str, Optional[str]]]]" = OrderedDict()
     if proof_config.get("enabled", False):
         from writing_proof import load_signer
         try:
@@ -1863,6 +1863,8 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # =================================================================
 
     LIVE_TEXT_TTL_SECONDS = 300
+    # A post Ghost says is gone is asked about again after this long.
+    LIVE_GONE_TTL_SECONDS = 60
     # After a failed lookup, no post calls the Content API for this long, so
     # a hung Ghost blocks the worker at most once per period rather than
     # once per post.
@@ -1877,8 +1879,14 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
     # The Content API is called while a widget request waits: keep it short.
     LIVE_POST_TIMEOUT_SECONDS = 5
 
-    def _live_post_text(post_id: str) -> Optional[str]:
-        """Canonical content of the live post via the Ghost Content API, or None if unavailable."""
+    def _live_post_text(post_id: str) -> tuple[str, Optional[str]]:
+        """The live post via the Ghost Content API.
+
+        Returns ``("ok", canonical text)``, ``("gone", None)`` when Ghost says
+        the post doesn't exist or isn't public, or ``("unknown", None)`` when
+        Ghost isn't configured or can't be reached.
+        """
+        from ghost.ghost_api import GhostAPIUnavailable, GhostPostNotFound
         from writing_proof import canonical_content
 
         now = time.time()
@@ -1888,24 +1896,28 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
 
         ghost_api_client = current_app.config.get("GHOST_API_CLIENT")
         if not ghost_api_client or not getattr(ghost_api_client, "enabled", False):
-            return None
+            return ("unknown", None)
         if now < live_lookup_backoff_until[0]:
-            return None
+            return ("unknown", None)
         try:
-            post = ghost_api_client.get_post_by_id(post_id, timeout=LIVE_POST_TIMEOUT_SECONDS)
-        except Exception:
-            logger.warning(f"Writing proof: could not fetch live post {post_id}", exc_info=True)
-            post = None
-        if not post:
+            post = ghost_api_client.fetch_public_post(post_id, timeout=LIVE_POST_TIMEOUT_SECONDS)
+        except GhostPostNotFound:
+            # One missing post says nothing about Ghost's health: no back-off.
+            result = ("gone", None)
+            ttl = LIVE_GONE_TTL_SECONDS
+        except Exception as e:  # GhostAPIUnavailable, or anything unexpected
+            logger.warning(f"Writing proof: could not fetch live post {post_id}: {e}")
             live_lookup_backoff_until[0] = now + LIVE_LOOKUP_BACKOFF_SECONDS
-            return None
+            return ("unknown", None)
+        else:
+            result = ("ok", canonical_content(post.get("title"), post.get("html"))["text"])
+            ttl = LIVE_TEXT_TTL_SECONDS
 
-        text = canonical_content(post.get("title"), post.get("html"))["text"]
-        live_text_cache[post_id] = (now + LIVE_TEXT_TTL_SECONDS, text)
+        live_text_cache[post_id] = (now + ttl, result)
         live_text_cache.move_to_end(post_id)
         while len(live_text_cache) > LIVE_TEXT_CACHE_SIZE:
             live_text_cache.popitem(last=False)
-        return text
+        return result
 
     def _trusted_keys(keys: Dict[str, bytes]) -> Dict[str, bytes]:
         """The current signing key plus the configured retired keys.
@@ -1966,7 +1978,8 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         """Summary of a post's signed writing history, for the Ghost widget.
 
         404 unless writing proof is enabled and the post is published and
-        public. ``verified`` checks the whole chain against the trusted keys
+        public, in POSSE's record and, when the Content API is configured, in
+        Ghost. ``verified`` checks the whole chain against the trusted keys
         (the current one and ``writing_proof.trusted_key_ids``); ``live_match``
         compares the latest fingerprint with the live post under the latest
         salt (null when the Ghost Content API isn't configured, the post
@@ -1990,7 +2003,12 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             return jsonify({"error": "Not found"}), 404
         post, entries, keys = proof
 
-        live_text = None if post["gated"] else _live_post_text(post_id)
+        live_state, live_text = _live_post_text(post_id)
+        if live_state == "gone":
+            # Deleted or unpublished in Ghost without POSSE hearing of it.
+            return jsonify({"error": "Not found"}), 404
+        if post["gated"]:
+            live_text = None
         summary = summarize(entries, _chain_verified(post_id, entries, keys), live_text)
         summary.update({
             "post_id": post_id,
@@ -2010,7 +2028,9 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         Deliberately not referrer-restricted: it's public, signed data meant
         to be downloaded and checked independently (docs/WRITING_PROOF.md).
         Only the latest entry carries its salt, so earlier, unpublished
-        versions can't be confirmed by guessing their text.
+        versions can't be confirmed by guessing their text. Shared caches
+        must revalidate, so a post deleted in Ghost stops being served at
+        once.
         """
         from writing_proof import PUBLISHED_ENTRY_FIELDS, public_jwk
 
@@ -2024,6 +2044,8 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
         if proof is None:
             return jsonify({"error": "Not found"}), 404
         post, entries, keys = proof
+        if _live_post_text(post_id)[0] == "gone":
+            return jsonify({"error": "Not found"}), 404
 
         # Whitelist: everything else stored with an entry (salts, the
         # digest of the content it replaced) would let readers confirm
@@ -2039,7 +2061,7 @@ def create_app(events_queue: Queue, notifier: Optional[PushoverNotifier] = None,
             "public_keys": [public_jwk(keys[k]) for k in used if k in keys],
             "entries": published,
         })
-        response.headers["Cache-Control"] = "public, max-age=60"
+        response.headers["Cache-Control"] = "public, no-cache"
         return response, 200
 
     # =================================================================

@@ -13,6 +13,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 logger = logging.getLogger(__name__)
 
 
+class GhostPostNotFound(Exception):
+    """Ghost reports that the post doesn't exist or isn't public."""
+
+
+class GhostAPIUnavailable(Exception):
+    """Ghost couldn't be asked: a timeout, connection error or other failure."""
+
+
 class GhostContentAPIClient:
     """
     Client for Ghost Content API to retrieve blog post information.
@@ -109,15 +117,13 @@ class GhostContentAPIClient:
         """Build full API URL for an endpoint."""
         return f"{self.api_url}/ghost/api/content/{endpoint}"
 
-    def _make_request(self, endpoint: str, params: Optional[Dict[str, Any]] = None,
-                      timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    def _make_request(self, endpoint: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
         Make a request to the Ghost Content API.
 
         Args:
             endpoint: API endpoint (e.g., "posts")
             params: Optional query parameters
-            timeout: Request timeout in seconds (default: the client's timeout)
 
         Returns:
             JSON response dictionary or None if request failed
@@ -131,7 +137,7 @@ class GhostContentAPIClient:
         request_params["key"] = self.api_key
 
         try:
-            response = requests.get(url, params=request_params, timeout=timeout or self.timeout)
+            response = requests.get(url, params=request_params, timeout=self.timeout)
             response.raise_for_status()
             return response.json()
         except requests.exceptions.Timeout:
@@ -192,15 +198,13 @@ class GhostContentAPIClient:
             return response["posts"]
         return []
 
-    def get_post_by_id(self, post_id: str, include: Optional[List[str]] = None,
-                       timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    def get_post_by_id(self, post_id: str, include: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
         """
         Retrieve a specific post by ID.
 
         Args:
             post_id: Ghost post ID
             include: List of relations to include
-            timeout: Request timeout in seconds (default: the client's timeout)
 
         Returns:
             Post dictionary or None if not found
@@ -209,10 +213,44 @@ class GhostContentAPIClient:
         if include:
             params["include"] = ",".join(include)
 
-        response = self._make_request(f"posts/{post_id}", params, timeout=timeout)
+        response = self._make_request(f"posts/{post_id}", params)
         if response and "posts" in response and len(response["posts"]) > 0:
             return response["posts"][0]
         return None
+
+    def fetch_public_post(self, post_id: str, timeout: Optional[float] = None) -> Dict[str, Any]:
+        """
+        Retrieve a post by ID, telling "not found" apart from "unreachable".
+
+        Unlike get_post_by_id, raises instead of returning None, so callers
+        can react differently to a post that is gone and a Ghost that is
+        down. Errors are logged without the request URL, which holds the key.
+
+        Raises:
+            GhostPostNotFound: Ghost answered 404, or with no post.
+            GhostAPIUnavailable: anything else went wrong.
+        """
+        if not self.enabled:
+            raise GhostAPIUnavailable("Ghost Content API client is not enabled")
+        try:
+            response = requests.get(
+                self._build_url(f"posts/{post_id}"),
+                params={"key": self.api_key},
+                timeout=timeout or self.timeout,
+            )
+        except requests.exceptions.RequestException as e:
+            raise GhostAPIUnavailable(type(e).__name__) from None
+        if response.status_code == 404:
+            raise GhostPostNotFound(post_id)
+        if not response.ok:
+            raise GhostAPIUnavailable(f"HTTP {response.status_code}")
+        try:
+            posts = response.json().get("posts")
+        except (ValueError, AttributeError):
+            raise GhostAPIUnavailable("invalid JSON") from None
+        if not isinstance(posts, list) or not posts or not isinstance(posts[0], dict):
+            raise GhostPostNotFound(post_id)
+        return posts[0]
 
     def get_post_by_slug(self, slug: str, include: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
         """

@@ -94,7 +94,10 @@ entries until their next save.
 
 Both endpoints return 404 unless writing proof is enabled and the post is
 **published and public**. Histories of drafts, scheduled, members-only and
-unpublished posts are never served. Both are rate limited like the other
+unpublished posts are never served. When the Ghost Content API is configured,
+they also return 404 while Ghost itself says the post doesn't exist or isn't
+public (checked at most once a minute per post), which covers a deletion
+whose webhook never reached POSSE. Both are rate limited like the other
 public APIs.
 
 ### `GET /api/proof/<post_id>`
@@ -127,8 +130,10 @@ A summary for the Ghost widget. Like `/api/interactions`, it is restricted to
 - `live_match`: the live post, fetched through the Ghost Content API
   (`ghost.content_api`, with a 5-second timeout) and fingerprinted with the
   latest entry's salt, matches the latest entry. The live content is cached
-  for 5 minutes, or until the next recorded save. After a failed lookup,
-  POSSE doesn't call the Content API for any post for 15 seconds. It is `null` when the Content API isn't configured, the
+  for 5 minutes, or until the next recorded save. If Ghost can't be reached
+  (a timeout, connection error or server error), POSSE doesn't call the
+  Content API for any post for 15 seconds; a post Ghost reports missing
+  doesn't trigger this. It is `null` when the Content API isn't configured, the
   post couldn't be read, or the latest save contains cards shown only to
   some visitors (Ghost's `kg-gated-block` markers), which the anonymous
   Content API leaves out. `false` means the live post differs from the last
@@ -161,7 +166,10 @@ published post check that entry's `digest`. Earlier entries' salts are never
 published.
 
 This endpoint is deliberately not referrer-restricted, so anyone can download
-it and check it with the steps below.
+it and check it with the steps below. It is sent with
+`Cache-Control: public, no-cache`, so shared caches must check back with
+POSSE before reusing it and stop serving it as soon as the post is deleted
+or unpublished.
 
 ## What is recorded
 

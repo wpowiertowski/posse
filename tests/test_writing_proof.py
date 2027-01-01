@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ghost.ghost import create_app
+from ghost.ghost_api import GhostAPIUnavailable, GhostContentAPIClient, GhostPostNotFound
 from interactions.storage import InteractionDataStore
 from writing_proof import (
     FORMAT,
@@ -646,7 +647,7 @@ def _write_history(app, status="published", visibility="public"):
 def _ghost_client(html="<p>one two three</p>", title="Post"):
     client = MagicMock()
     client.enabled = True
-    client.get_post_by_id.return_value = {"id": POST_ID, "title": title, "html": html}
+    client.fetch_public_post.return_value = {"id": POST_ID, "title": title, "html": html}
     return client
 
 
@@ -758,25 +759,58 @@ class TestProofApi:
                           '<!--kg-gated-block:end-->', title="Post", status="published"))
         with app.test_client() as client:
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
-        ghost.get_post_by_id.assert_not_called()
 
-    def test_failed_live_lookup_backs_off_for_every_post(self, tmp_path, monkeypatch):
+    def test_unreachable_ghost_backs_off_for_every_post(self, tmp_path, monkeypatch):
+        other_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
         ghost = _ghost_client()
-        ghost.get_post_by_id.return_value = None
+        ghost.fetch_public_post.side_effect = GhostAPIUnavailable("ReadTimeout")
         app = _api_app(tmp_path, ghost_api_client=ghost)
-        _write_history(app)
+        store = _write_history(app)
+        record_save(store, app.config["WRITING_PROOF_SIGNER"], {**_post(status="published"), "id": other_id})
         clock = [1_000_000.0]
         monkeypatch.setattr("ghost.ghost.time.time", lambda: clock[0])
         with app.test_client() as client:
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is None
             clock[0] += 5
-            client.get(f"/api/proof/{POST_ID}")
-            client.get("/api/proof/aaaaaaaaaaaaaaaaaaaaaaaa")
-            assert ghost.get_post_by_id.call_count == 1
+            assert client.get(f"/api/proof/{other_id}").get_json()["live_match"] is None
+            assert ghost.fetch_public_post.call_count == 1
             clock[0] += 15
-            ghost.get_post_by_id.return_value = {"id": POST_ID, "title": "Post", "html": "<p>one two three</p>"}
+            ghost.fetch_public_post.side_effect = None
+            ghost.fetch_public_post.return_value = {"id": POST_ID, "title": "Post", "html": "<p>one two three</p>"}
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
-        assert ghost.get_post_by_id.call_count == 2
+        assert ghost.fetch_public_post.call_count == 2
+
+    def test_post_gone_in_ghost_is_hidden_without_backing_off(self, tmp_path, monkeypatch):
+        # Deleted in Ghost, but the delete webhook never reached POSSE.
+        other_id = "aaaaaaaaaaaaaaaaaaaaaaaa"
+        ghost = _ghost_client()
+        app = _api_app(tmp_path, ghost_api_client=ghost)
+        store = _write_history(app)
+        record_save(store, app.config["WRITING_PROOF_SIGNER"],
+                    {**_post("<p>one two three</p>", title="Post", status="published"), "id": other_id})
+        ghost.fetch_public_post.side_effect = lambda post_id, timeout: (
+            (_ for _ in ()).throw(GhostPostNotFound(post_id)) if post_id == POST_ID
+            else {"id": other_id, "title": "Post", "html": "<p>one two three</p>"})
+        clock = [1_000_000.0]
+        monkeypatch.setattr("ghost.ghost.time.time", lambda: clock[0])
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}").status_code == 404
+            assert client.get(f"/api/proof/{POST_ID}/log").status_code == 404
+            # The other post is still compared with Ghost.
+            assert client.get(f"/api/proof/{other_id}").get_json()["live_match"] is True
+            # The gone post is asked about again only after a minute.
+            clock[0] += 30
+            client.get(f"/api/proof/{POST_ID}")
+            assert ghost.fetch_public_post.call_count == 2
+            clock[0] += 31
+            client.get(f"/api/proof/{POST_ID}")
+        assert ghost.fetch_public_post.call_count == 3
+
+    def test_log_is_revalidated_by_shared_caches(self, tmp_path):
+        app = _api_app(tmp_path)
+        _write_history(app)
+        with app.test_client() as client:
+            assert client.get(f"/api/proof/{POST_ID}/log").headers["Cache-Control"] == "public, no-cache"
 
     def test_replaced_digest_is_never_published(self, tmp_path):
         app = _api_app(tmp_path)
@@ -832,7 +866,7 @@ class TestProofApi:
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
             client.get(f"/api/proof/{POST_ID}")
         # Second view served from cache; the lookup uses a short timeout.
-        ghost.get_post_by_id.assert_called_once_with(POST_ID, timeout=5)
+        ghost.fetch_public_post.assert_called_once_with(POST_ID, timeout=5)
 
     def test_recorded_save_refreshes_live_match(self, tmp_path):
         ghost = _ghost_client()
@@ -843,9 +877,9 @@ class TestProofApi:
             edited = _post("<p>one two three four</p>", title="Post", updated_at="2027-01-01T10:05:00.000Z",
                            status="published")
             assert _signed_post(client, {"post": {"current": edited}}).get_json()["recorded"] is True
-            ghost.get_post_by_id.return_value = {"id": POST_ID, "title": "Post", "html": edited["html"]}
+            ghost.fetch_public_post.return_value = {"id": POST_ID, "title": "Post", "html": edited["html"]}
             assert client.get(f"/api/proof/{POST_ID}").get_json()["live_match"] is True
-        assert ghost.get_post_by_id.call_count == 2
+        assert ghost.fetch_public_post.call_count == 2
 
     def test_live_mismatch(self, tmp_path):
         app = _api_app(tmp_path, ghost_api_client=_ghost_client(html="<p>edited outside the record</p>"))
@@ -855,7 +889,7 @@ class TestProofApi:
 
     def test_live_post_unavailable(self, tmp_path):
         ghost = _ghost_client()
-        ghost.get_post_by_id.return_value = None
+        ghost.fetch_public_post.side_effect = GhostAPIUnavailable("HTTP 500")
         app = _api_app(tmp_path, ghost_api_client=ghost)
         _write_history(app)
         with app.test_client() as client:
@@ -878,3 +912,56 @@ class TestProofApi:
             ok = client.get(f"/api/proof/{POST_ID}", headers={"Referer": "https://blog.example.com/post/"})
             assert ok.status_code == 200
             assert client.get(f"/api/proof/{POST_ID}/log").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Ghost Content API lookup for the live post
+# ---------------------------------------------------------------------------
+
+class TestFetchPublicPost:
+    @pytest.fixture
+    def client(self):
+        return GhostContentAPIClient(api_url="https://blog.example.com", api_key="k" * 26)
+
+    def _response(self, status, body):
+        response = MagicMock()
+        response.status_code = status
+        response.ok = 200 <= status < 300
+        response.json.return_value = body
+        return response
+
+    def test_returns_post(self, client, monkeypatch):
+        import requests
+        monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(200, {"posts": [{"id": POST_ID}]}))
+        assert client.fetch_public_post(POST_ID, timeout=5) == {"id": POST_ID}
+
+    @pytest.mark.parametrize("status,body", [(404, {"errors": []}), (200, {"posts": []})])
+    def test_not_found(self, client, monkeypatch, status, body):
+        import requests
+        monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(status, body))
+        with pytest.raises(GhostPostNotFound):
+            client.fetch_public_post(POST_ID)
+
+    def test_server_error_and_timeout_are_unavailable(self, client, monkeypatch):
+        import requests
+        monkeypatch.setattr(requests, "get", lambda *a, **k: self._response(503, {}))
+        with pytest.raises(GhostAPIUnavailable):
+            client.fetch_public_post(POST_ID)
+
+        def timeout(*a, **k):
+            raise requests.exceptions.ReadTimeout("https://blog.example.com/?key=" + "k" * 26)
+        monkeypatch.setattr(requests, "get", timeout)
+        with pytest.raises(GhostAPIUnavailable) as e:
+            client.fetch_public_post(POST_ID)
+        assert "k" * 26 not in str(e.value)
+
+    def test_passes_timeout(self, client, monkeypatch):
+        import requests
+        seen = {}
+
+        def get(url, params, timeout):
+            seen.update(url=url, timeout=timeout)
+            return self._response(200, {"posts": [{"id": POST_ID}]})
+        monkeypatch.setattr(requests, "get", get)
+        client.fetch_public_post(POST_ID, timeout=5)
+        assert seen["url"].endswith(f"/ghost/api/content/posts/{POST_ID}") and seen["timeout"] == 5
