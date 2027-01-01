@@ -1121,7 +1121,16 @@
         const proofBox = proofWidget.closest('.writing-proof-box');
         const proofPostId = proofWidget.dataset.postId;
         // posse_api_url points at <posse>/api/interactions; the proof API sits beside it.
-        const proofBase = (proofWidget.dataset.apiUrl || '').replace(/\/api\/interactions\/?$/, '');
+        const proofBase = (() => {
+            const apiUrl = proofWidget.dataset.apiUrl || '';
+            try {
+                const url = new URL(apiUrl, window.location.href);
+                const match = url.pathname.match(/^(.*)\/api\/interactions\/?$/);
+                if (match) return url.origin + match[1];
+            } catch (e) { /* reported below */ }
+            console.warn('Writing history: posse_api_url should end in /api/interactions; got', apiUrl);
+            return '';
+        })();
         const proofKeyPins = (proofWidget.dataset.keyPin || '').split(',').map(k => k.trim().toLowerCase()).filter(Boolean);
         const SIGNED_FIELDS = ['digest', 'format', 'key_id', 'n', 'post_id', 'previous', 'recorded', 'saved', 'words'];
         const GENESIS = '0'.repeat(64);

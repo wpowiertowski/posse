@@ -182,7 +182,8 @@ or unpublished.
 `widget/social-interactions.hbs` shows a **Writing history** box under the
 social engagement box when `posse_api_url` is set and POSSE has a history
 for the post. POSSE's URL is derived from `posse_api_url` by dropping
-`/api/interactions`. The box stays hidden for posts without one.
+`/api/interactions` (and any query string). If the setting doesn't end in
+`/api/interactions`, the box stays hidden and the browser console says why. The box stays hidden for posts without one.
 
 - **Collapsed:** a badge, the number of signed versions, the word count, and
   when the post was first and last saved. The badge reads **✓ Verified**,
