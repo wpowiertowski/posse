@@ -103,7 +103,10 @@ For each save, POSSE compares the content with the post's latest entry:
   precision, so for two saves in the same second POSSE also uses the
   webhook's `post.previous`: a save with the latest entry's timestamp and the
   content that entry replaced is ignored, unless its own `post.previous` is
-  the latest entry's content (a genuine revert). Without `post.previous` the
+  the latest entry's content (a genuine revert). Likewise, a save with the
+  timestamp POSSE holds whose `post.previous` shows it started from a
+  different status or visibility is ignored, so a late same-second edit
+  can't republish a post that was just unpublished. Without `post.previous` the
   order they arrive in wins. One case can't be told apart: two same-second
   saves that swap the content back and forth (A→B, then B→A), delivered in
   reverse, look like a revert, so the history ends on the earlier content

@@ -249,6 +249,28 @@ class TestRecordSave:
         monkeypatch.setattr(store, "_connect", real)
         assert store.get_proof_post(POST_ID)["status"] == "deleted"
 
+    def test_same_second_status_change_delivered_late_is_stale(self, store, signer):
+        # In one second: edit A->B (still published), then unpublish. The
+        # unpublish arrives first; the edit must not republish the post.
+        t = "2027-01-01T10:00:05.000Z"
+        record_save(store, signer, _post("<p>a</p>", updated_at="2027-01-01T10:00:00.000Z", status="published"))
+        unpublish = record_save(store, signer, _post("<p>b</p>", updated_at=t, status="draft"),
+                                previous={"html": "<p>a</p>", "status": "published"})
+        assert unpublish["reason"] == "changed"
+        edit = record_save(store, signer, _post("<p>b</p>", updated_at=t, status="published"),
+                           previous={"html": "<p>a</p>"})
+        assert edit["reason"] == "stale"
+        assert store.get_proof_post(POST_ID)["status"] == "draft"
+
+    def test_same_second_status_change_in_order_is_accepted(self, store, signer):
+        t = "2027-01-01T10:00:05.000Z"
+        record_save(store, signer, _post("<p>a</p>", updated_at="2027-01-01T10:00:00.000Z", status="published"))
+        record_save(store, signer, _post("<p>b</p>", updated_at=t, status="published"), previous={"html": "<p>a</p>"})
+        result = record_save(store, signer, _post("<p>b</p>", updated_at=t, status="draft"),
+                             previous={"status": "published"})
+        assert result["reason"] == "unchanged"
+        assert store.get_proof_post(POST_ID)["status"] == "draft"
+
     def test_same_second_save_without_previous_is_recorded(self, store, signer):
         t = "2027-01-01T10:00:05.000Z"
         record_save(store, signer, _post("<p>one</p>", updated_at=t))
@@ -380,6 +402,23 @@ class TestLoadSigner:
         assert stat.S_IMODE(os.stat(tmp_path / GENERATED_KEY_FILENAME).st_mode) == 0o600
         assert sorted(p.name for p in tmp_path.iterdir()) == [GENERATED_KEY_FILENAME]
         assert load_signer(None, str(tmp_path)).key_id == first.key_id
+
+    def test_failed_fallback_write_leaves_no_empty_key(self, tmp_path, monkeypatch):
+        def no_links(src, dst):
+            raise PermissionError("hard links not supported")
+        monkeypatch.setattr(os, "link", no_links)
+        real_fdopen = os.fdopen
+
+        def fdopen(fd, mode="r", *args, **kwargs):
+            f = real_fdopen(fd, mode, *args, **kwargs)
+            if (tmp_path / GENERATED_KEY_FILENAME).exists():  # the fallback write
+                f.close()
+                raise OSError(28, "No space left on device")
+            return f
+        monkeypatch.setattr(os, "fdopen", fdopen)
+        with pytest.raises(OSError):
+            load_signer(None, str(tmp_path))
+        assert list(tmp_path.iterdir()) == []
 
     def test_generation_leaves_no_temporary_files(self, tmp_path):
         load_signer(None, str(tmp_path))

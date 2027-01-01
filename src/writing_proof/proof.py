@@ -262,8 +262,12 @@ def _write_new_key(path: str, pem: bytes) -> None:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
                 return
-            with os.fdopen(fd, "wb") as f:
-                f.write(pem)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(pem)
+            except BaseException:
+                os.unlink(path)  # An empty key file would block every later start.
+                raise
         logger.info("Generated a new writing proof signing key at %s", path)
     finally:
         os.unlink(tmp_path)
@@ -315,7 +319,9 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
     - ``stale``: the save is older than the latest entry or the latest status
       POSSE knows of (a webhook delivered late or retried), or it has the
       latest entry's timestamp and the content that entry replaced, without
-      replacing that entry's content itself; nothing changes.
+      replacing that entry's content itself, or it has the timestamp POSSE
+      holds but didn't start from the status and visibility POSSE holds;
+      nothing changes.
     - ``unchanged``: the content matches the latest entry; only the post's
       status record is updated.
     - ``changed``: a new entry is appended.
@@ -332,6 +338,9 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
     visibility = post.get("visibility") or ""
     public = status == "published" and visibility == "public"
 
+    # store.transaction() is an in-process lock: this read-check-append is
+    # safe because POSSE runs one worker process (gunicorn_config.py). With
+    # more, it would need a BEGIN IMMEDIATE transaction around it.
     with store.transaction():
         last = store.get_last_proof_entry(post_id)
         last_n = last["n"] if last else 0
@@ -354,6 +363,14 @@ def record_save(store: Any, signer: ProofSigner, post: Dict[str, Any],
             # Same second, and this is the content the latest entry replaced,
             # and it doesn't itself replace the latest entry (which would make
             # it a genuine revert): an older save arriving late.
+            return {"recorded": False, "reason": "stale", "n": last_n}
+        if (known and known["status"] != "deleted" and isinstance(previous, Mapping)
+                and parse_time(saved) == parse_time(known["updated_at"])
+                and (previous.get("status", status) != known["status"]
+                     or previous.get("visibility", visibility) != known["visibility"])):
+            # Same second, but this save didn't start from the status POSSE
+            # holds (Ghost's previous lists only fields that changed): an
+            # older save arriving late, whose status must not win.
             return {"recorded": False, "reason": "stale", "n": last_n}
 
         post_record = {
