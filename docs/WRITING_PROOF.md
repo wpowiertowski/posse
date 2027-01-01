@@ -322,3 +322,9 @@ For each entry, in order:
 
 `writing_proof.verify_entries()` implements exactly these checks. As noted
 above, they can't tell whether entries were dropped from the end.
+
+## Credits
+
+Writing proof is inspired by Mat Duggan's
+[provenance-worker](https://gitlab.com/matdevdug/minimal-ghost-theme/-/tree/main/provenance-worker), which he describes in
+[How can I prove this wasn't written by an LLM?](https://matduggan.com/how-can-i-prove-this-wasnt-written-by-an-llm/)

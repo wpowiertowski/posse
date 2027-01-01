@@ -28,6 +28,10 @@ against the live post while earlier, unpublished versions can't be confirmed
 by guessing their text. Entries also keep, privately, a salted digest of the
 content they replaced (``replaced``), used to spot an older save that arrives
 late with the same timestamp.
+
+Inspired by Mat Duggan's provenance-worker:
+https://gitlab.com/matdevdug/minimal-ghost-theme/-/tree/main/provenance-worker
+(see https://matduggan.com/how-can-i-prove-this-wasnt-written-by-an-llm/).
 """
 
 from __future__ import annotations
