@@ -27,7 +27,7 @@
     {{#if @custom.posse_api_url}}
     <div class="social-interactions-container writing-proof-box" hidden>
         <h3>Writing history</h3>
-        <div id="writing-proof-widget" data-post-id="{{id}}" data-api-url="{{@custom.posse_api_url}}"></div>
+        <div id="writing-proof-widget" data-post-id="{{id}}" data-api-url="{{@custom.posse_api_url}}" data-key-pin="{{@custom.posse_proof_key_id}}"></div>
     </div>
     <style>
         .writing-proof-summary { display: flex; flex-wrap: wrap; align-items: center; gap: .5em .75em; }
@@ -1111,7 +1111,9 @@
     // Shows the signed record of this post's saves. Expanding the details
     // downloads the signed log and re-checks every hash and Ed25519
     // signature in the reader's browser (Web Crypto), falling back to POSSE's
-    // own check where the browser doesn't support Ed25519.
+    // own check where the browser doesn't support Ed25519. With the theme's
+    // posse_proof_key_id setting (comma-separated key ids), every entry must
+    // be signed by one of those keys.
     const proofWidget = document.getElementById('writing-proof-widget');
 
     if (proofWidget) {
@@ -1119,7 +1121,8 @@
         const proofPostId = proofWidget.dataset.postId;
         // posse_api_url points at <posse>/api/interactions; the proof API sits beside it.
         const proofBase = (proofWidget.dataset.apiUrl || '').replace(/\/api\/interactions\/?$/, '');
-        const SIGNED_FIELDS = ['digest', 'format', 'n', 'post_id', 'previous', 'recorded', 'saved', 'words'];
+        const proofKeyPins = (proofWidget.dataset.keyPin || '').split(',').map(k => k.trim().toLowerCase()).filter(Boolean);
+        const SIGNED_FIELDS = ['digest', 'format', 'key_id', 'n', 'post_id', 'previous', 'recorded', 'saved', 'words'];
         const GENESIS = '0'.repeat(64);
 
         function el(tag, className, text) {
@@ -1156,23 +1159,47 @@
             return '{' + SIGNED_FIELDS.map(k => `${JSON.stringify(k)}:${JSON.stringify(entry[k])}`).join(',') + '}';
         }
 
+        function base64UrlToBytes(text) {
+            if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text)) throw new Error('bad base64url');
+            const binary = atob(text.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - text.length % 4) % 4));
+            return Uint8Array.from(binary, c => c.charCodeAt(0));
+        }
+
+        // True when every key id is in the pin list (or nothing is pinned).
+        function keysPinned(keyIds, pins) {
+            return !pins.length || keyIds.every(id => pins.includes(id));
+        }
+
+        // Checks the log against what the summary promised (expected: postId,
+        // versions, words, pins), then every link, hash and signature.
         // Returns true/false, or null when the browser can't verify Ed25519.
-        async function verifyInBrowser(log) {
-            if (!window.crypto || !window.crypto.subtle || !log.public_key) return null;
-            let key;
+        async function verifyInBrowser(log, expected) {
+            if (!window.crypto || !window.crypto.subtle) return null;
             try {
-                key = await crypto.subtle.importKey(
-                    'jwk', { kty: 'OKP', crv: 'Ed25519', x: log.public_key.x },
-                    { name: 'Ed25519' }, false, ['verify']
-                );
-            } catch (e) {
-                return null;
-            }
-            try {
+                const entries = log.entries;
+                if (!Array.isArray(entries) || !entries.length || !Array.isArray(log.public_keys)) return false;
+                if (log.post_id !== expected.postId || entries.length !== expected.versions
+                    || entries[entries.length - 1].words !== expected.words) return false;
+                if (!keysPinned(entries.map(e => e.key_id), expected.pins)) return false;
+
+                const keys = {};
+                for (const jwk of log.public_keys) {
+                    const raw = base64UrlToBytes(jwk.x);
+                    const id = bytesToHex(await crypto.subtle.digest('SHA-256', raw)).slice(0, 16);
+                    if (raw.length !== 32 || id !== jwk.kid) return false;
+                    try {
+                        keys[id] = await crypto.subtle.importKey('raw', raw, { name: 'Ed25519' }, false, ['verify']);
+                    } catch (e) {
+                        return null;  // No Ed25519 in this browser.
+                    }
+                }
+
                 let previous = GENESIS;
-                for (let i = 0; i < log.entries.length; i++) {
-                    const entry = log.entries[i];
-                    if (entry.n !== i + 1 || entry.previous !== previous) return false;
+                for (let i = 0; i < entries.length; i++) {
+                    const entry = entries[i];
+                    if (entry.n !== i + 1 || entry.previous !== previous || entry.post_id !== expected.postId) return false;
+                    const key = keys[entry.key_id];
+                    if (!key) return false;
                     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalJson(entry)));
                     if (bytesToHex(hash) !== entry.hash) return false;
                     const ok = await crypto.subtle.verify(
@@ -1181,7 +1208,7 @@
                     if (!ok) return false;
                     previous = entry.hash;
                 }
-                return log.entries.length > 0;
+                return true;
             } catch (e) {
                 return false;
             }
@@ -1198,8 +1225,12 @@
             }
         }
 
+        function failedBadge() {
+            return el('span', 'writing-proof-badge is-failed', '✗ Not verified');
+        }
+
         function badgeFor(summary) {
-            if (!summary.verified) return el('span', 'writing-proof-badge is-failed', '✗ Not verified');
+            if (!summary.verified || !keysPinned(summary.key_ids || [], proofKeyPins)) return failedBadge();
             if (summary.live_match === false) return el('span', 'writing-proof-badge is-warning', '⚠ Edited since last record');
             return el('span', 'writing-proof-badge is-verified', '✓ Verified');
         }
@@ -1209,7 +1240,9 @@
             if (browserCheck === true) {
                 facts.append(el('li', '', 'Every signature and link in the record was checked in your browser.'));
             } else if (browserCheck === false) {
-                facts.append(el('li', '', 'Your browser found a signature or link in the record that does not check out.'));
+                facts.append(el('li', '', 'Your browser found a signature, link or key in the record that does not check out.'));
+            } else if (!keysPinned(summary.key_ids || [], proofKeyPins)) {
+                facts.append(el('li', '', 'The record is signed by a key this site does not list as its own.'));
             } else {
                 facts.append(el('li', '', summary.verified
                     ? 'POSSE checked every signature and link in the record. (Your browser can\'t check Ed25519 signatures itself.)'
@@ -1243,7 +1276,8 @@
 
             const note = el('p', 'writing-proof-note',
                 'A signed, hash-linked record of every save of this post, holding a fingerprint of the text, '
-                + 'not the text itself. It shows how the post grew over time; it does not show who wrote it. ');
+                + 'not the text itself, kept by this site\'s own server. It shows how the post grew over time; '
+                + 'it does not show who wrote it. ');
             const download = el('a', '', 'Download the signed record (JSON)');
             download.href = `${proofBase}${summary.log_url}`;
             download.rel = 'noopener';
@@ -1254,8 +1288,9 @@
 
         function renderProof(summary) {
             const headline = el('div', 'writing-proof-summary');
+            let badge = badgeFor(summary);
             headline.append(
-                badgeFor(summary),
+                badge,
                 el('span', '', `${plural(summary.versions, 'signed version')} · ${plural(summary.words, 'word')}`)
             );
             const range = el('div', 'writing-proof-range',
@@ -1276,7 +1311,15 @@
                     loaded = false;
                     return;
                 }
-                renderDetails(body, summary, log, await verifyInBrowser(log));
+                const browserCheck = await verifyInBrowser(log, {
+                    postId: proofPostId, versions: summary.versions, words: summary.words, pins: proofKeyPins,
+                });
+                if (browserCheck === false) {
+                    const failed = failedBadge();
+                    badge.replaceWith(failed);
+                    badge = failed;
+                }
+                renderDetails(body, summary, log, browserCheck);
             });
 
             proofWidget.replaceChildren(headline, range, details);
